@@ -99,24 +99,72 @@ def load_config(path: str | Path) -> Config:
     return Config(**{name: cls(**(raw.get(name) or {})) for name, cls in sections.items()})
 
 
+SUPPORTED_DEVICES = ("auto", "cuda", "gpu", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu")
+
+
+def _set_flag(name: str, value: int):
+    if hasattr(jt.flags, name):
+        setattr(jt.flags, name, int(value))
+
+
+def _has_backend(attr_has: str, flag_name: str) -> bool:
+    if hasattr(jt, attr_has) and bool(getattr(jt, attr_has)):
+        return True
+    if flag_name == "use_acl" and hasattr(jt.flags, "use_acl"):
+        return bool(os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_OPP_PATH") or Path("/usr/local/Ascend").exists())
+    return False
+
+
 def resolve_device(device: str | None = None) -> str:
-    """Configure Jittor execution device ('auto', 'cuda'/'gpu', or 'cpu')."""
+    """Configure Jittor execution backend ('auto', 'cuda', 'acl'/'npu'/'ascend', 'rocm'/'hip', 'mps', 'cpu')."""
     choice = (device or os.environ.get("NEDO_DEVICE") or "auto").strip().lower()
+    for fl in ("use_cuda", "use_acl", "use_rocm", "use_mps"):
+        _set_flag(fl, 0)
+
     if choice == "cpu":
-        jt.flags.use_cuda = 0
         return "cpu"
     if choice in ("cuda", "gpu"):
-        if not jt.has_cuda:
+        if not getattr(jt, "has_cuda", False):
             raise RuntimeError("CUDA/GPU requested, but Jittor has no CUDA backend available.")
-        jt.flags.use_cuda = 1
+        _set_flag("use_cuda", 1)
         return "cuda"
+    if choice in ("acl", "npu", "ascend"):
+        if not hasattr(jt.flags, "use_acl"):
+            raise RuntimeError(
+                "Ascend NPU ('acl') requested, but this Jittor build has no 'use_acl' flag. "
+                "Install Jittor from source on an Ascend CANN 8.0+ host after sourcing ascend-toolkit/set_env.sh."
+            )
+        _set_flag("use_acl", 1)
+        return "acl"
+    if choice in ("rocm", "hip"):
+        if hasattr(jt.flags, "use_rocm"):
+            _set_flag("use_rocm", 1)
+            return "rocm"
+        if getattr(jt, "has_cuda", False):
+            # Many Jittor-ROCm/HIP builds expose HIP devices through use_cuda=1.
+            _set_flag("use_cuda", 1)
+            return "rocm"
+        raise RuntimeError("ROCm/HIP requested, but this Jittor build has no ROCm/HIP backend available.")
+    if choice == "mps":
+        if not hasattr(jt.flags, "use_mps"):
+            raise RuntimeError("Apple MPS requested, but this Jittor build has no 'use_mps' flag.")
+        _set_flag("use_mps", 1)
+        return "mps"
     if choice == "auto":
-        if jt.has_cuda:
-            jt.flags.use_cuda = 1
+        if getattr(jt, "has_cuda", False):
+            _set_flag("use_cuda", 1)
             return "cuda"
-        jt.flags.use_cuda = 0
+        if _has_backend("has_acl", "use_acl"):
+            _set_flag("use_acl", 1)
+            return "acl"
+        if _has_backend("has_rocm", "use_rocm"):
+            _set_flag("use_rocm", 1)
+            return "rocm"
+        if _has_backend("has_mps", "use_mps"):
+            _set_flag("use_mps", 1)
+            return "mps"
         return "cpu"
-    raise ValueError(f"Unknown device: {device!r} (expected 'auto', 'cuda', or 'cpu')")
+    raise ValueError(f"Unknown device: {device!r} (expected one of {SUPPORTED_DEVICES})")
 
 
 def _to_cpu_value(value):

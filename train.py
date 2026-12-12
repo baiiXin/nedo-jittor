@@ -15,8 +15,9 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("outputs/train"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--steps", type=int, help="Override total training steps")
-    parser.add_argument("--device", type=str, default=None, choices=("auto", "cuda", "cpu"),
-                        help="Execution device (default: auto)")
+    parser.add_argument("--device", type=str, default=None,
+                        choices=("auto", "cuda", "gpu", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"),
+                        help="Execution backend (default: auto, supports CUDA / Ascend ACL / ROCm / MPS / CPU)")
     args = parser.parse_args()
     train(load_train_config(args.config), args.output, resume=args.resume, steps=args.steps, device=args.device)
 
