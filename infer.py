@@ -338,6 +338,11 @@ def main():
     parser.add_argument("--steps", type=int, default=None, help="Optional step cap for quick smoke tests")
     args = parser.parse_args()
     run_rollout(args.config, args.weights, args.output, device=args.device, max_steps=args.steps)
+    if args.device in ("musa", "mthreads"):
+        import os, sys
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

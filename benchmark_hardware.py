@@ -381,6 +381,11 @@ def main():
     out_path = args.output or Path(f"hardware_bench_{resolved}.json")
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(f"\nSaved report -> {out_path}", flush=True)
+    if resolved == "musa":
+        import sys
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

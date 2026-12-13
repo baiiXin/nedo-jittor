@@ -35,7 +35,14 @@ class Model:
     def edge_ratios(self, positions: jt.Var) -> jt.Var:
         start = self.edges[:, 0]
         end = self.edges[:, 1]
-        diff = positions[..., end, :] - positions[..., start, :]
+        if positions.ndim <= 2:
+            diff = positions[end] - positions[start]
+        else:
+            tail = tuple(int(d) for d in positions.shape[-2:])
+            lead = int(positions.numel()) // (tail[0] * tail[1])
+            flat = positions.reshape((lead,) + tail)
+            diff = jt.stack([flat[i][end] - flat[i][start] for i in range(lead)], dim=0)
+            diff = diff.reshape(tuple(int(d) for d in positions.shape[:-2]) + (int(end.numel()), tail[1]))
         return jt.sqrt((diff * diff).sum(-1)) / self.rest_edge_length
 
 

@@ -20,6 +20,11 @@ def main():
                         help="Execution backend (default: auto, supports CUDA / MUSA / Ascend ACL / ROCm / MPS / CPU)")
     args = parser.parse_args()
     train(load_train_config(args.config), args.output, resume=args.resume, steps=args.steps, device=args.device)
+    if args.device in ("musa", "mthreads"):
+        import sys
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

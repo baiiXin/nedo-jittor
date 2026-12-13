@@ -90,9 +90,23 @@ def bool_not(x: jt.Var) -> jt.Var:
     return x.int8() == 0
 
 
+def _on_acl() -> bool:
+    """True when Jittor is executing on the Huawei Ascend ACL backend."""
+    try:
+        import jittor.compiler as _compiler
+        return bool(int(getattr(jt.flags, "use_cuda", 0))) and bool(int(getattr(_compiler, "has_acl", 0)))
+    except Exception:
+        return False
+
+
 def safe_searchsorted(sorted_seq: jt.Var, values: jt.Var, *, right: bool = False) -> jt.Var:
     """Backend-agnostic searchsorted with fusion barrier (avoids Jittor 1.3.11 compiler segfault)."""
     jt.sync([sorted_seq, values])
+    if _on_acl():
+        seq_np = to_numpy(sorted_seq)
+        val_np = to_numpy(values)
+        out_np = np.searchsorted(seq_np, val_np, side="right" if right else "left")
+        return as_var(out_np.astype(np.int32, copy=False), jt.int32)
     out = jt.searchsorted(sorted_seq, values, right=right)
     out.sync()
     return out
