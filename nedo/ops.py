@@ -172,7 +172,7 @@ def safe_searchsorted(sorted_seq: jt.Var, values: jt.Var, *, right: bool = False
     return out
 
 
-def expand_slots(counts: jt.Var, cum: jt.Var, total: int) -> tuple[jt.Var, jt.Var]:
+def expand_slots(counts: jt.Var, cum: jt.Var | None, total: int) -> tuple[jt.Var, jt.Var]:
     """Expand per-slot counts into (slot, local) arrays of length `total`.
 
     On Ascend ACL, linear `np.repeat` is ~9x faster than `searchsorted(cum, arange(total))`

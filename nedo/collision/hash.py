@@ -7,6 +7,7 @@ import numpy as np
 
 from ..config import SolverConfig
 from ..ops import (
+    _on_acl,
     as_var,
     bool_and,
     bool_not,
@@ -219,9 +220,10 @@ def _query_vt(
     if int(nz_slots.numel()) == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
+    nz_slots_i32 = nz_slots.int32()
     nz_starts = c_starts[nz_slots]
     nz_counts = c_counts[nz_slots]
-    nz_rows = (nz_slots // 27).int32()
+    nz_rows = (nz_slots_i32 // 27).int32()
 
     r_sq = float(radius) * float(radius)
     budget = 16_000_000 if jt.flags.use_cuda else 500_000
@@ -234,27 +236,37 @@ def _query_vt(
     src_parts = []
     dst_parts = []
 
-    cum_all = jt.cumsum(nz_counts, dim=0)
-    total_all = int(cum_all[-1].item())
+    on_acl = _on_acl()
+    if on_acl:
+        # Materialize lazy slot arrays before any SliceV2 batching (avoids Jittor ACL
+        # pool-reuse aliasing when slicing unevaluated expressions on multi-batch queries).
+        jt.sync([nz_starts, nz_counts, nz_rows])
+        nz_counts_np = to_numpy(nz_counts)
+        total_all = int(nz_counts_np.sum(dtype=np.int64))
+        cum_all = None
+    else:
+        cum_all = jt.cumsum(nz_counts, dim=0)
+        total_all = int(cum_all[-1].item())
     if total_all == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
     if total_all <= budget:
-        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all)]
+        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all, True)]
     else:
-        nz_counts_np = to_numpy(nz_counts)
-        batches = [(s0, s1, bt, None) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
+        if not on_acl:
+            nz_counts_np = to_numpy(nz_counts)
+        batches = [(s0, s1, bt, None, False) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
 
-    for s0, s1, batch_total, pre_cum in batches:
+    for s0, s1, batch_total, pre_cum, is_full in batches:
         if batch_total == 0:
             continue
-        if pre_cum is not None:
+        if is_full:
             b_starts, b_rows, b_counts, cum = nz_starts, nz_rows, nz_counts, pre_cum
         else:
             b_starts = nz_starts[s0:s1]
             b_rows = nz_rows[s0:s1]
             b_counts = nz_counts[s0:s1]
-            cum = jt.cumsum(b_counts, dim=0)
+            cum = None if on_acl else jt.cumsum(b_counts, dim=0)
         slot, local = expand_slots(b_counts, cum, batch_total)
         f_id = order[b_starts[slot] + local]
         v_id = b_rows[slot]
@@ -335,10 +347,11 @@ def _query_ee(
     if int(nz_slots.numel()) == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
+    nz_slots_i32 = nz_slots.int32()
     nz_starts = c_starts[nz_slots]
     nz_counts = c_counts[nz_slots]
-    nz_rows = (nz_slots // n_off).int32()
-    nz_same_cell = ((nz_slots.int32() - nz_rows * n_off) == 0) if self_query else None
+    nz_rows = (nz_slots_i32 // n_off).int32()
+    nz_same_cell = ((nz_slots_i32 - nz_rows * n_off) == 0) if self_query else None
 
     r_sq = float(radius) * float(radius)
     budget = 16_000_000 if jt.flags.use_cuda else 500_000
@@ -351,28 +364,41 @@ def _query_ee(
     src_parts = []
     dst_parts = []
 
-    cum_all = jt.cumsum(nz_counts, dim=0)
-    total_all = int(cum_all[-1].item())
+    on_acl = _on_acl()
+    if on_acl:
+        # Materialize lazy slot arrays before any SliceV2 batching (avoids Jittor ACL
+        # pool-reuse aliasing when slicing unevaluated expressions on multi-batch queries).
+        sync_list = [nz_starts, nz_counts, nz_rows]
+        if nz_same_cell is not None:
+            sync_list.append(nz_same_cell)
+        jt.sync(sync_list)
+        nz_counts_np = to_numpy(nz_counts)
+        total_all = int(nz_counts_np.sum(dtype=np.int64))
+        cum_all = None
+    else:
+        cum_all = jt.cumsum(nz_counts, dim=0)
+        total_all = int(cum_all[-1].item())
     if total_all == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
     if total_all <= budget:
-        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all)]
+        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all, True)]
     else:
-        nz_counts_np = to_numpy(nz_counts)
-        batches = [(s0, s1, bt, None) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
+        if not on_acl:
+            nz_counts_np = to_numpy(nz_counts)
+        batches = [(s0, s1, bt, None, False) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
 
-    for s0, s1, batch_total, pre_cum in batches:
+    for s0, s1, batch_total, pre_cum, is_full in batches:
         if batch_total == 0:
             continue
-        if pre_cum is not None:
+        if is_full:
             b_starts, b_rows, b_counts, cum = nz_starts, nz_rows, nz_counts, pre_cum
             b_same = nz_same_cell
         else:
             b_starts = nz_starts[s0:s1]
             b_rows = nz_rows[s0:s1]
             b_counts = nz_counts[s0:s1]
-            cum = jt.cumsum(b_counts, dim=0)
+            cum = None if on_acl else jt.cumsum(b_counts, dim=0)
             b_same = nz_same_cell[s0:s1] if self_query else None
         slot, local = expand_slots(b_counts, cum, batch_total)
         eb = order[b_starts[slot] + local]
