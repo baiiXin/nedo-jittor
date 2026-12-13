@@ -110,7 +110,14 @@ def _segment_distance_sq(p: jt.Var, q: jt.Var, c: jt.Var, d: jt.Var, eps: float)
     return vec_norm_sq(diff)
 
 
-def _build_grid(positions: jt.Var, primitives: jt.Var, radius: float, pair_margin: bool):
+def _build_grid(
+    positions: jt.Var,
+    primitives: jt.Var,
+    radius: float,
+    pair_margin: bool,
+    *,
+    extra_half_extent: float | None = None,
+):
     """Build 64^3 spatial hash grid over triangle (K=3) or edge (K=2) primitives."""
     n = int(primitives.shape[0])
     pts = positions[primitives]  # (N, K, 3)
@@ -118,7 +125,10 @@ def _build_grid(positions: jt.Var, primitives: jt.Var, radius: float, pair_margi
     p_hi = pts.max(dim=1)  # (N, 3)
     centers = 0.5 * (p_lo + p_hi)
     extent = float((p_hi - p_lo).max().item()) if n > 0 else 0.0
-    bound = extent if pair_margin else extent * 0.5
+    if extra_half_extent is not None:
+        bound = extent * 0.5 + float(extra_half_extent)
+    else:
+        bound = extent if pair_margin else extent * 0.5
     cell = (float(radius) + bound) * 1.001 + 1.0e-6
 
     kx = jt.floor(centers[:, 0] / cell).int32() & 63
@@ -197,14 +207,17 @@ def _query_vt(
     limit: int | None = None,
     skip_body_body_nv: int = 0,
     check_shared_vertex: bool = True,
+    query_verts: jt.Var | None = None,
 ):
     n_faces = int(faces.shape[0])
     empty_i32 = jt.empty((0,), dtype=jt.int32)
+    if query_verts is not None:
+        rows = int(query_verts.shape[0])
     if rows == 0 or n_faces == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
     cell, starts, ends, order, f_lo, f_hi, f_pts = _build_grid(positions, faces, radius, pair_margin=False)
-    q_pos = positions[:rows]
+    q_pos = positions[query_verts] if query_verts is not None else positions[:rows]
     qx = jt.floor(q_pos[:, 0] / cell).int32()
     qy = jt.floor(q_pos[:, 1] / cell).int32()
     qz = jt.floor(q_pos[:, 2] / cell).int32()
@@ -272,20 +285,24 @@ def _query_vt(
         v_id = b_rows[slot]
 
         # Stage 1: Fused 1D AABB cull + shared-vertex + skip_body_body
-        vpx, vpy, vpz = px[v_id], py[v_id], pz[v_id]
+        if query_verts is not None:
+            v_global = query_verts[v_id]
+        else:
+            v_global = v_id
+        vpx, vpy, vpz = px[v_global], py[v_global], pz[v_global]
         dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_id] - vpx, vpx - f_hi_x[f_id]))
         dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_id] - vpy, vpy - f_hi_y[f_id]))
         dz = jt.maximum(0.0, jt.maximum(f_lo_z[f_id] - vpz, vpz - f_hi_z[f_id]))
         mask = (dx * dx + dy * dy + dz * dz) < r_sq
         if check_shared_vertex:
-            mask = bool_and(mask, v_id != f0[f_id], v_id != f1[f_id], v_id != f2[f_id])
+            mask = bool_and(mask, v_global != f0[f_id], v_global != f1[f_id], v_global != f2[f_id])
         if skip_body_body_nv > 0:
-            mask = bool_and(mask, bool_not(bool_and(v_id >= skip_body_body_nv, f0[f_id] >= skip_body_body_nv)))
+            mask = bool_and(mask, bool_not(bool_and(v_global >= skip_body_body_nv, f0[f_id] >= skip_body_body_nv)))
 
         keep1 = jt.where(mask)[0]
         if int(keep1.numel()) == 0:
             continue
-        v_k = v_id[keep1]
+        v_k = v_global[keep1]
         f_k = f_id[keep1]
 
         # Stage 2: Exact vertex-triangle distance
@@ -301,6 +318,8 @@ def _query_vt(
     src = src_parts[0] if len(src_parts) == 1 else jt.concat(src_parts, dim=0)
     dst = dst_parts[0] if len(dst_parts) == 1 else jt.concat(dst_parts, dim=0)
     src, dst = _apply_filter_keys(src, dst, filter_keys, n_faces)
+    if query_verts is not None:
+        return src, dst, jt.empty((0,), dtype=jt.int32)
     return _cap_per_row(src, dst, rows, limit)
 
 
@@ -322,13 +341,17 @@ def _query_ee(
     if rows == 0 or n_dst == 0:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
 
-    cell, starts, ends, order, d_lo, d_hi, d_pts = _build_grid(positions, dst_edges, radius, pair_margin=True)
     if self_query:
+        cell, starts, ends, order, d_lo, d_hi, d_pts = _build_grid(positions, dst_edges, radius, pair_margin=True)
         s_lo, s_hi, s_pts = d_lo, d_hi, d_pts
     else:
         s_pts = positions[src_edges]
         s_lo = s_pts.min(dim=1)
         s_hi = s_pts.max(dim=1)
+        s_half_ext = 0.5 * float((s_hi - s_lo).max().item())
+        cell, starts, ends, order, d_lo, d_hi, d_pts = _build_grid(
+            positions, dst_edges, radius, pair_margin=False, extra_half_extent=s_half_ext,
+        )
 
     q_centers = 0.5 * (s_lo + s_hi)
     qx = jt.floor(q_centers[:, 0] / cell).int32()
@@ -461,6 +484,112 @@ def query_bipartite(positions, src_count, src_edges, dst_faces, dst_edges, radiu
         self_query=False, filter_keys=None, limit=None, skip_body_body_nv=0,
     )
     return vt_v, vt_f, ee_a, ee_b
+
+
+def query_cross_cloth_body(
+    positions: jt.Var,
+    nv: int,
+    nf: int,
+    ne: int,
+    cloth_faces: jt.Var,
+    cloth_edges: jt.Var,
+    body_surface_verts: jt.Var,
+    body_faces: jt.Var,
+    body_edges: jt.Var,
+    radius: float,
+    epsilon: float,
+    small_thresh: float,
+):
+    """Exact cloth-vs-body contact query with cloth-AABB culling and small/large primitive splitting.
+
+    Avoids expanding body-body pairs and prevents large body primitives from inflating the
+    cloth-cloth spatial hash cell size.
+    """
+    empty = jt.empty((0,), dtype=jt.int32)
+    r = float(radius)
+    cloth_pos = positions[:nv]
+    c_lo = cloth_pos.min(dim=0) - r
+    c_hi = cloth_pos.max(dim=0) + r
+    c_lo_np = to_numpy(c_lo)
+    c_hi_np = to_numpy(c_hi)
+    pos_np = to_numpy(positions)
+
+    vt_v_parts = []
+    vt_f_parts = []
+    ee_a_parts = []
+    ee_b_parts = []
+
+    def _cat(parts):
+        if not parts:
+            return empty
+        return parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
+
+    # 1. Body surface vertices overlapping cloth AABB vs cloth faces
+    bsv_np = to_numpy(body_surface_verts).astype(np.int32, copy=False)
+    if len(bsv_np) > 0:
+        bv_pts = pos_np[bsv_np]
+        bv_mask = np.all((bv_pts >= c_lo_np) & (bv_pts <= c_hi_np), axis=1)
+        bv_near_np = bsv_np[bv_mask]
+        if len(bv_near_np) > 0:
+            bv_near = as_var(bv_near_np, jt.int32)
+            v_hit, f_hit, _ = _query_vt(
+                positions, cloth_faces, 0, r,
+                filter_keys=None, limit=None, skip_body_body_nv=0, check_shared_vertex=False,
+                query_verts=bv_near,
+            )
+            if int(v_hit.numel()) > 0:
+                vt_v_parts.append(v_hit)
+                vt_f_parts.append(f_hit)
+
+    # 2. Cloth vertices vs body faces overlapping cloth AABB (split small vs large)
+    bf_np = to_numpy(body_faces).astype(np.int32, copy=False)
+    if len(bf_np) > 0:
+        bf_pts = pos_np[bf_np]
+        bf_lo = bf_pts.min(axis=1)
+        bf_hi = bf_pts.max(axis=1)
+        bf_ov = np.all((bf_hi >= c_lo_np) & (bf_lo <= c_hi_np), axis=1)
+        bf_idx = np.flatnonzero(bf_ov)
+        if len(bf_idx) > 0:
+            bf_ext = (bf_hi[bf_idx] - bf_lo[bf_idx]).max(axis=1)
+            for sub_mask in (bf_ext <= small_thresh, bf_ext > small_thresh):
+                sub_ids = bf_idx[sub_mask]
+                if len(sub_ids) == 0:
+                    continue
+                sub_faces = as_var(bf_np[sub_ids], jt.int32)
+                sub_map = as_var((sub_ids + nf).astype(np.int32), jt.int32)
+                v_hit, f_hit, _ = _query_vt(
+                    positions, sub_faces, nv, r,
+                    filter_keys=None, limit=None, skip_body_body_nv=0, check_shared_vertex=False,
+                )
+                if int(v_hit.numel()) > 0:
+                    vt_v_parts.append(v_hit)
+                    vt_f_parts.append(sub_map[f_hit])
+
+    # 3. Cloth edges vs body edges overlapping cloth AABB (split small vs large)
+    be_np = to_numpy(body_edges).astype(np.int32, copy=False)
+    if len(be_np) > 0:
+        be_pts = pos_np[be_np]
+        be_lo = be_pts.min(axis=1)
+        be_hi = be_pts.max(axis=1)
+        be_ov = np.all((be_hi >= c_lo_np) & (be_lo <= c_hi_np), axis=1)
+        be_idx = np.flatnonzero(be_ov)
+        if len(be_idx) > 0:
+            be_ext = (be_hi[be_idx] - be_lo[be_idx]).max(axis=1)
+            for sub_mask in (be_ext <= small_thresh, be_ext > small_thresh):
+                sub_ids = be_idx[sub_mask]
+                if len(sub_ids) == 0:
+                    continue
+                sub_edges = as_var(be_np[sub_ids], jt.int32)
+                sub_map = as_var((sub_ids + ne).astype(np.int32), jt.int32)
+                ea_hit, eb_hit, _ = _query_ee(
+                    positions, cloth_edges, sub_edges, r, float(epsilon),
+                    self_query=False, filter_keys=None, limit=None, skip_body_body_nv=0,
+                )
+                if int(ea_hit.numel()) > 0:
+                    ee_a_parts.append(ea_hit)
+                    ee_b_parts.append(sub_map[eb_hit])
+
+    return _cat(vt_v_parts), _cat(vt_f_parts), _cat(ee_a_parts), _cat(ee_b_parts)
 
 
 class Detector:

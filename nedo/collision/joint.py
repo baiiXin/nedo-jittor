@@ -5,10 +5,10 @@ from dataclasses import dataclass, replace
 import jittor as jt
 import numpy as np
 
-from ..ops import as_var, bool_and, safe_any, to_numpy
+from ..ops import as_var, bool_and, safe_any, scatter_count_1d, to_numpy
 from ..state import ContactPairs, ContactSnapshot
 from .dat import DAT
-from .hash import Detector, query_bipartite
+from .hash import Detector, query_bipartite, query_cross_cloth_body
 from .topology import contact_filter_keys, mesh_topology
 
 
@@ -91,14 +91,28 @@ class BodyDAT:
             edges_i32=as_var(edges_np.astype(np.int32), jt.int32),
         )
         self.solver_config = replace(solver_config, vt_buffer_size=None, ee_buffer_size=None)
+        self._total_edges = int(len(edges_np))
+        self.separated_cross = not bool(config.self_contact)
 
-        det_model = self._build_detector_mesh(
-            cloth, cloth_rest_np, cloth_faces_np, cloth_edges_np,
-            body_np, body_faces, body_faces_np, body_edges_jt, body_edges_np,
-            solver_config.filter_rings,
-        )
-        skip_nv = 0 if config.self_contact else self.nv
-        self.detector = Detector(det_model, self.solver_config, skip_body_body_nv=skip_nv)
+        if self.separated_cross:
+            cloth_ext = float(_primitive_extents_np(cloth_rest_np, cloth_faces_np).max()) if self.nf else 0.0
+            self._small_thresh = max(2.0 * cloth_ext, 0.04)
+            self._cloth_faces_i32 = as_var(cloth_faces_np.astype(np.int32), jt.int32)
+            self._cloth_edges_i32 = as_var(cloth_edges_np.astype(np.int32), jt.int32)
+            self._body_surface_ids_i32 = as_var(
+                (np.flatnonzero(body_surface_np) + self.nv).astype(np.int32), jt.int32,
+            )
+            self._body_faces_comb_i32 = as_var((body_faces_np + self.nv).astype(np.int32), jt.int32)
+            self._body_edges_comb_i32 = as_var((body_edges_np + self.nv).astype(np.int32), jt.int32)
+            self.has_large = False
+            self.detector = Detector(cloth, self.solver_config, skip_body_body_nv=0)
+        else:
+            det_model = self._build_detector_mesh(
+                cloth, cloth_rest_np, cloth_faces_np, cloth_edges_np,
+                body_np, body_faces, body_faces_np, body_edges_jt, body_edges_np,
+                solver_config.filter_rings,
+            )
+            self.detector = Detector(det_model, self.solver_config, skip_body_body_nv=0)
         self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
 
         self.snapshot = None
@@ -177,6 +191,35 @@ class BodyDAT:
 
     def detect(self, positions: jt.Var):
         reference = positions.clone()
+        if self.separated_cross:
+            cloth_pairs = self.detector.detect(reference[:self.nv], self.dat.query_radius, capture=False)
+            cross_vt_v, cross_vt_f, cross_ee_a, cross_ee_b = query_cross_cloth_body(
+                reference,
+                self.nv,
+                self.nf,
+                self.ne,
+                self._cloth_faces_i32,
+                self._cloth_edges_i32,
+                self._body_surface_ids_i32,
+                self._body_faces_comb_i32,
+                self._body_edges_comb_i32,
+                self.dat.query_radius,
+                self.solver_config.edge_eps,
+                self._small_thresh,
+            )
+            vt_v = _cat_1d_i32(cloth_pairs.vertex_ids, cross_vt_v)
+            vt_f = _cat_1d_i32(cloth_pairs.face_ids, cross_vt_f)
+            ee_a = _cat_1d_i32(cloth_pairs.edge_a, cross_ee_a)
+            ee_b = _cat_1d_i32(cloth_pairs.edge_b, cross_ee_b)
+            self.detector.buffers["vt"] = (None, scatter_count_1d(vt_v, self.nv + self.nb))
+            self.detector.buffers["ee"] = (None, scatter_count_1d(ee_a, self._total_edges))
+            self.snapshot = ContactSnapshot(reference, ContactPairs(vt_v, vt_f, ee_a, ee_b))
+            self.cloth_snapshot = ContactSnapshot(reference[:self.nv].clone(), cloth_pairs)
+            self.cross_pairs = ContactPairs(cross_vt_v, cross_vt_f, cross_ee_a, cross_ee_b)
+            self.updates = 0
+            self.detections += 1
+            return
+
         pairs = self.detector.detect(reference, self.dat.query_radius, capture=False)
 
         vt_v, vt_f, ee_a, ee_b = pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b
