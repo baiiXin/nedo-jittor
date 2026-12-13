@@ -7,7 +7,7 @@ import jittor as jt
 from jittor import nn
 import numpy as np
 
-from ..ops import as_var, to_numpy
+from ..ops import as_var, segment_reduce_1d, to_numpy
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
@@ -52,7 +52,7 @@ def node_features(
 
 
 def _segment_reduce(values: jt.Var, op: str, node_ids: jt.Var, num_segments: int) -> jt.Var:
-    return values.reindex_reduce(op, [num_segments], ["@e0(i0)"], extras=[node_ids])
+    return segment_reduce_1d(values, op, node_ids, num_segments)
 
 
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):

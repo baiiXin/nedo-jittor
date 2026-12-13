@@ -20,7 +20,8 @@ def main():
                         help="Execution backend (default: auto, supports CUDA / MUSA / Ascend ACL / ROCm / MPS / CPU)")
     args = parser.parse_args()
     train(load_train_config(args.config), args.output, resume=args.resume, steps=args.steps, device=args.device)
-    if args.device in ("musa", "mthreads"):
+    from nedo.ops import _on_musa
+    if args.device in ("musa", "mthreads") or _on_musa():
         import sys
         sys.stdout.flush()
         sys.stderr.flush()

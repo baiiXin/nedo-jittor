@@ -129,7 +129,10 @@ class Solver:
             if self.prescribe_pins and self.has_pins:
                 state.positions = self.constrain(state.positions, control)
             if self.body_query is not None:
-                state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
+                cull_r = max(0.10, 10.0 * float(self.model.config.body_contact_radius))
+                state.body_contact = self.body_query.query(
+                    state.positions, control.body_next, control.body_current, cull_radius=cull_r,
+                )
             else:
                 state.body_contact = None
             if state.previous_velocity is None:
@@ -259,6 +262,14 @@ class Solver:
                     compute_energy=is_last and compute_energy,
                 )
                 self.accept(state, result)
+                # Flush lazy graph periodically when DAT is off to prevent super-linear DAG scheduling overhead
+                if self.dat is None and not is_last and (iteration + 1) % 4 == 0:
+                    jt.sync([
+                        state.candidate,
+                        state.history.last_gradient,
+                        state.history.last_update,
+                        state.history.log_scale,
+                    ])
             self.finish(state)
             return scalar_terms(result.terms) if compute_energy and result is not None else {}
 

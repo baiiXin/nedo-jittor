@@ -99,8 +99,22 @@ def _on_acl() -> bool:
         return False
 
 
+def _on_musa() -> bool:
+    """True when Jittor is executing on the Moore Threads MUSA backend."""
+    try:
+        from pathlib import Path
+        return bool(int(getattr(jt.flags, "use_musa", 0))) or (
+            bool(int(getattr(jt.flags, "use_cuda", 0))) and Path("/usr/local/musa").exists()
+        )
+    except Exception:
+        return False
+
+
 def safe_searchsorted(sorted_seq: jt.Var, values: jt.Var, *, right: bool = False) -> jt.Var:
     """Backend-agnostic searchsorted with fusion barrier (avoids Jittor 1.3.11 compiler segfault)."""
+    if _on_musa():
+        # Jittor_MUSA (1.3.10) executes searchsorted cleanly without blocking host syncs.
+        return jt.searchsorted(sorted_seq, values, right=right)
     jt.sync([sorted_seq, values])
     if _on_acl():
         seq_np = to_numpy(sorted_seq)
@@ -128,3 +142,26 @@ def scatter_min_1d(idx: jt.Var, val: jt.Var, n_bins: int, init_val: float = 1.0)
         extras=[idx.int32()],
     )
     return jt.minimum(float(init_val), reduced)
+
+
+def segment_reduce_1d(values: jt.Var, op: str, seg_ids: jt.Var, num_segments: int) -> jt.Var:
+    """Contention-free 1D segment reduction (add/maximum/minimum) via 2-stage sub-binning on GPU."""
+    n = int(values.shape[0])
+    num_segments = int(num_segments)
+    if n == 0 or num_segments == 0:
+        if op == "add":
+            return jt.zeros((num_segments,), dtype=values.dtype)
+        return values.reindex_reduce(op, [num_segments], ["@e0(i0)"], extras=[seg_ids])
+    # When reducing many elements into few bins on GPU (e.g. batch_size=8), sub-binning eliminates
+    # severe global atomic contention (e.g. 23ms -> <0.1ms on MTT S4000).
+    if jt.flags.use_cuda and num_segments <= 64 and n >= num_segments * 128:
+        sub = 64
+        bins = seg_ids.int32() * sub + (jt.arange(n, dtype=jt.int32) & (sub - 1))
+        partial = values.reindex_reduce(op, [num_segments * sub], ["@e0(i0)"], extras=[bins]).reshape(num_segments, sub)
+        if op == "add":
+            return partial.sum(dim=1)
+        if op == "maximum":
+            return partial.max(dim=1)
+        if op == "minimum":
+            return partial.min(dim=1)
+    return values.reindex_reduce(op, [num_segments], ["@e0(i0)"], extras=[seg_ids])

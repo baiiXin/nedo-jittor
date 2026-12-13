@@ -48,6 +48,22 @@ pip install pyvista imageio imageio-ffmpeg
 
 > **Note for CUDA 12 without cuDNN**: NeDO contains no convolution layers. If your CUDA toolkit does not include cuDNN headers, set `export conv_opt=1` before running on GPU.
 
+### Moore Threads MUSA (MTT S4000, MUSA 5.2.0)
+
+On a Moore Threads MTT S4000 host with `IGLICT/Jittor_MUSA` and MUSA 5.2.0, run the idempotent one-command compatibility patch before your first run (fixes removed `MUBLAS_STATUS_*` / `MURAND_STATUS_NOT_CREATED` / `MUSPARSE_STATUS_*` enums in `musa_compiler.py`):
+
+```bash
+python scripts/patch_jittor_musa.py --jittor-root /path/to/Jittor_MUSA
+python benchmark_hardware.py --device musa
+```
+
+Then run inference or training with `--device musa` (or `--device auto`):
+
+```bash
+python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat --device musa
+python train.py --config train.yaml --output outputs/train_musa --device musa
+```
+
 ---
 
 ## Usage (`--device auto | cuda | cpu`)
@@ -133,6 +149,22 @@ All **15 / 15 official examples** pass with `status = complete`, `bad_edge_fract
   - `twist` (`4.0 s`), `jump` (`11.0 s`), `two-layers` (`18.5 s`), `franka` (`23.3 s`), `ballet` (`28.9 s`), `breakdancing` (`38.2 s`), `basketball` (`42.4 s`), `squishy-ball` (`104.6 s`), `kick` (`300.0 s`, `JointBody` + `BodyDAT`, `depth = 0.00 mm`) — all `bad_edge_fraction = 0.0000`.
 - **CPU-Only End-to-End Rollouts (`--device cpu`)**:
   - `beam-mass-ratio` (30 steps, `4.38 s`, `bad = 0.0`), `teapot-flat` (30 steps, `11.40 s`, `bad = 0.0`), `sphere` (10 steps, `59.53 s`, `bad = 0.0`, `depth = 0.00 mm`).
+
+### 4. Moore Threads MTT S4000 (`--device musa`, MUSA 5.2.0) Optimization Results (`opt/musa`)
+
+Verified on **Moore Threads MTT S4000 (48 GB, MUSA 5.2.0)** with 100% Pure Jittor (`8/8` `benchmark_hardware.py --device musa` PASS, zero `torch`/`triton`/`warp`/`jt.code`):
+
+| Workload | Baseline (`main`) | Optimized (`opt/musa`) | Speedup | Numerical Parity |
+| --- | --- | --- | --- | --- |
+| `benchmark_hardware` `tet_infer` | `172.5 ms/step` | **`138.0 ms/step`** | **1.25×** | `edge_p99=1.0250`, finite |
+| `benchmark_hardware` `cloth_body_infer` | `1,152.5 ms/step` | **`221.5 ms/step`** | **5.20×** | `edge_p99=1.0000`, finite |
+| `beam-mass-ratio` (240/240 full) | `74.3 ms/step` | **`67.6 ms/step`** (`15.84 s` full) | **1.10×** | `edge_p99=1.0222`, `bad=0.0` |
+| `teapot-flat` (480/480 full) | `30.7 ms/step` | **`25.8 ms/step`** (`11.71 s` full) | **1.19×** | `edge_p99=1.0000`, `bad=0.0` |
+| `twist` (warm steady) | `109.6 ms/step` | **`97.0 ms/step`** | **1.13×** | `bad=0.0`, `depth=0.00 mm` |
+| `sphere` (V=13,005, 15 iters) | `3,653.3 ms/step` | **`400.1 ms/step`** (`body`: `2,212 → 12.7 ms`) | **9.13×** | `bad=0.0`, `depth=0.00 mm` |
+| `rumba` (V=15,656, 5 iters) | `5,274.3 ms/step` | **`646.3 ms/step`** (`body`: `2,856 → 152.9 ms`) | **8.16×** | `bad=0.0`, `depth=0.00 mm` |
+| `train.py` (`pool=2, bs=2` + `--resume`) | `147.9 ms/step` | **`99.3 ms/step`** | **1.49×** | `2/2` accepted, finite |
+| `train.py` (`pool=8, bs=8`, 50 steps) | `535.2 ms/step` | **`242.9 ms/step`** (`217.7 ms` steady) | **2.20×** | `8/8` accepted, 15 resets, finite |
 
 ---
 

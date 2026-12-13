@@ -28,12 +28,20 @@ class TetEnergy:
             self._volume = model.tet_volume * model.tet_stiffness_scale
         else:
             self._volume = model.tet_volume
+        self._vol_u = self._volume.unsqueeze(-1)
+        # Pre-unpack 3x3 Dm_inv entries so kinematics & stress fuse without batched 3x3 GEMM launches
+        dm = self._dm_inv
+        self._dm00, self._dm01, self._dm02 = dm[:, 0, 0:1], dm[:, 0, 1:2], dm[:, 0, 2:3]
+        self._dm10, self._dm11, self._dm12 = dm[:, 1, 0:1], dm[:, 1, 1:2], dm[:, 1, 2:3]
+        self._dm20, self._dm21, self._dm22 = dm[:, 2, 0:1], dm[:, 2, 1:2], dm[:, 2, 2:3]
 
     def _kinematics(self, x: jt.Var):
         i, j, k, l = self._tets[:, 0], self._tets[:, 1], self._tets[:, 2], self._tets[:, 3]
-        ds = jt.stack((x[j] - x[i], x[k] - x[i], x[l] - x[i]), dim=-1)  # (T, 3, 3)
-        f = jt.matmul(ds, self._dm_inv)  # (T, 3, 3)
-        f0, f1, f2 = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+        xi = x[i]
+        d0, d1, d2 = x[j] - xi, x[k] - xi, x[l] - xi
+        f0 = d0 * self._dm00 + d1 * self._dm10 + d2 * self._dm20
+        f1 = d0 * self._dm01 + d1 * self._dm11 + d2 * self._dm21
+        f2 = d0 * self._dm02 + d1 * self._dm12 + d2 * self._dm22
         c0 = vec_cross(f1, f2)
         c1 = vec_cross(f2, f0)
         c2 = vec_cross(f0, f1)
@@ -46,9 +54,13 @@ class TetEnergy:
         i, j, k, l, f0, f1, f2, c0, c1, c2 = self._kinematics(x)
         mu, lam = float(self.mu), float(self.lam)
         pressure = (lam * (vec_dot(f0, c0) - 1.0 - mu / lam)).unsqueeze(-1)
-        stress = jt.stack((mu * f0 + pressure * c0, mu * f1 + pressure * c1, mu * f2 + pressure * c2), dim=-1)
-        h = self._volume.reshape(-1, 1, 1) * jt.matmul(stress, self._dm_inv.transpose(0, 2, 1))
-        gj, gk, gl = h[:, :, 0], h[:, :, 1], h[:, :, 2]
+        vol = self._vol_u
+        p0 = vol * (mu * f0 + pressure * c0)
+        p1 = vol * (mu * f1 + pressure * c1)
+        p2 = vol * (mu * f2 + pressure * c2)
+        gj = p0 * self._dm00 + p1 * self._dm01 + p2 * self._dm02
+        gk = p0 * self._dm10 + p1 * self._dm11 + p2 * self._dm12
+        gl = p0 * self._dm20 + p1 * self._dm21 + p2 * self._dm22
         return (
             scatter_add_vec3(i, -gj - gk - gl, n_verts)
             + scatter_add_vec3(j, gj, n_verts)

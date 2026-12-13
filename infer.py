@@ -338,7 +338,8 @@ def main():
     parser.add_argument("--steps", type=int, default=None, help="Optional step cap for quick smoke tests")
     args = parser.parse_args()
     run_rollout(args.config, args.weights, args.output, device=args.device, max_steps=args.steps)
-    if args.device in ("musa", "mthreads"):
+    from nedo.ops import _on_musa
+    if args.device in ("musa", "mthreads") or _on_musa():
         import os, sys
         sys.stdout.flush()
         sys.stderr.flush()

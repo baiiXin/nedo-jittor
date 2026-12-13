@@ -244,11 +244,10 @@ def _cloth_contact_terms(
     def _accumulate_pairs(ids_list, w_list, sep):
         nonlocal vc, vf, gc, gf
         dist = vec_norm(sep)
-        # Preserve non-finite distances so training stability check detects NaN/Inf
+        # Preserve non-finite distances so training stability check detects NaN/Inf (zero host sync)
         finite = safe_isfinite(dist)
         in_range = bool_and(finite, dist < radius)
-        nonfinite_count = int(bool_not(finite).sum().item())
-        if nonfinite_count > 0 and need_value:
+        if need_value:
             vc = vc + jt.where(bool_not(finite), dist, 0.0).sum()
         a_idx = jt.where(in_range)[0]
         if int(a_idx.numel()) == 0:
@@ -282,51 +281,60 @@ def _cloth_contact_terms(
                 for cid, cw in zip(ids_a, w_a):
                     gc = gc + scatter_add_vec3(cid, cw.unsqueeze(-1) * tot_force, n_verts)
 
-    # VT pairs
     n_vt = int(cloth_pairs.vertex_ids.numel())
+    n_ee = int(cloth_pairs.edge_a.numel())
+    if n_vt == 0 and n_ee == 0:
+        return vc, vf, gc, gf
+
+    # Conservative scalar AABB cutoff (strictly >= per-pair cutoff; avoids O(N_pairs) abs/max)
+    max_coord = jt.maximum(1.0, jt.abs(x).max())
+    cutoff = radius + 40.0 * separation_eps(max_coord)
+    cutoff_sq = cutoff * cutoff
+
+    # VT pairs: compute per-face AABBs once on F faces instead of N_vt pairs
     if n_vt > 0:
         v_ids = cloth_pairs.vertex_ids
         f_ids = cloth_pairs.face_ids
-        i0 = v_ids
-        i1, i2, i3 = faces[f_ids, 0], faces[f_ids, 1], faces[f_ids, 2]
-        p, a, b, c = x[i0], x[i1], x[i2], x[i3]
-        lo = jt.minimum(a, jt.minimum(b, c))
-        hi = jt.maximum(a, jt.maximum(b, c))
-        mag = jt.maximum(1.0, jt.maximum(jt.abs(p).max(dim=-1), jt.maximum(jt.abs(lo).max(dim=-1), jt.abs(hi).max(dim=-1))))
-        cutoff = radius + 40.0 * separation_eps(mag)
-        gap_box = jt.maximum(jt.maximum(lo - p, p - hi), 0.0)
-        gap_d2 = vec_norm_sq(gap_box)
-        ok = bool_or(gap_d2 <= cutoff * cutoff, bool_not(safe_isfinite(gap_d2)))
+        f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+        fa_p, fb_p, fc_p = x[f0], x[f1], x[f2]
+        f_lo = jt.minimum(fa_p, jt.minimum(fb_p, fc_p))
+        f_hi = jt.maximum(fa_p, jt.maximum(fb_p, fc_p))
+        vp = x[v_ids]
+        dx = jt.maximum(0.0, jt.maximum(f_lo[f_ids, 0] - vp[:, 0], vp[:, 0] - f_hi[f_ids, 0]))
+        dy = jt.maximum(0.0, jt.maximum(f_lo[f_ids, 1] - vp[:, 1], vp[:, 1] - f_hi[f_ids, 1]))
+        dz = jt.maximum(0.0, jt.maximum(f_lo[f_ids, 2] - vp[:, 2], vp[:, 2] - f_hi[f_ids, 2]))
+        gap_d2 = dx * dx + dy * dy + dz * dz
+        ok = bool_or(gap_d2 <= cutoff_sq, bool_not(safe_isfinite(gap_d2)))
         keep = jt.where(ok)[0]
         if int(keep.numel()) > 0:
-            i0, i1, i2, i3 = i0[keep], i1[keep], i2[keep], i3[keep]
-            p, a, b, c = p[keep], a[keep], b[keep], c[keep]
+            i0 = v_ids[keep]
+            fk = f_ids[keep]
+            i1, i2, i3 = f0[fk], f1[fk], f2[fk]
+            p, a, b, c = vp[keep], fa_p[fk], fb_p[fk], fc_p[fk]
             closest, bary = triangle_closest_point(a, b, c, p)
             sep = p - closest
             ones = jt.ones((int(keep.numel()),), dtype=jt.float32)
             _accumulate_pairs([i0, i1, i2, i3], [ones, -bary[:, 0], -bary[:, 1], -bary[:, 2]], sep)
 
-    # EE pairs
-    n_ee = int(cloth_pairs.edge_a.numel())
+    # EE pairs: compute per-edge AABBs once on E edges instead of N_ee pairs
     if n_ee > 0:
         ea = cloth_pairs.edge_a
         eb = cloth_pairs.edge_b
-        i0, i1 = edges[ea, 0], edges[ea, 1]
-        i2, i3 = edges[eb, 0], edges[eb, 1]
-        a, b, c, d = x[i0], x[i1], x[i2], x[i3]
-        lo1, hi1 = jt.minimum(a, b), jt.maximum(a, b)
-        lo2, hi2 = jt.minimum(c, d), jt.maximum(c, d)
-        mag1 = jt.maximum(jt.abs(lo1).max(dim=-1), jt.abs(hi1).max(dim=-1))
-        mag2 = jt.maximum(jt.abs(lo2).max(dim=-1), jt.abs(hi2).max(dim=-1))
-        mag = jt.maximum(1.0, jt.maximum(mag1, mag2))
-        cutoff = radius + 40.0 * separation_eps(mag)
-        gap_box = jt.maximum(jt.maximum(lo1 - hi2, lo2 - hi1), 0.0)
-        gap_d2 = vec_norm_sq(gap_box)
-        ok = bool_or(gap_d2 <= cutoff * cutoff, bool_not(safe_isfinite(gap_d2)))
+        e0, e1 = edges[:, 0], edges[:, 1]
+        ea_p, eb_p = x[e0], x[e1]
+        e_lo = jt.minimum(ea_p, eb_p)
+        e_hi = jt.maximum(ea_p, eb_p)
+        dx = jt.maximum(0.0, jt.maximum(e_lo[ea, 0] - e_hi[eb, 0], e_lo[eb, 0] - e_hi[ea, 0]))
+        dy = jt.maximum(0.0, jt.maximum(e_lo[ea, 1] - e_hi[eb, 1], e_lo[eb, 1] - e_hi[ea, 1]))
+        dz = jt.maximum(0.0, jt.maximum(e_lo[ea, 2] - e_hi[eb, 2], e_lo[eb, 2] - e_hi[ea, 2]))
+        gap_d2 = dx * dx + dy * dy + dz * dz
+        ok = bool_or(gap_d2 <= cutoff_sq, bool_not(safe_isfinite(gap_d2)))
         keep = jt.where(ok)[0]
         if int(keep.numel()) > 0:
-            i0, i1, i2, i3 = i0[keep], i1[keep], i2[keep], i3[keep]
-            a, b, c, d = a[keep], b[keep], c[keep], d[keep]
+            eak, ebk = ea[keep], eb[keep]
+            i0, i1 = e0[eak], e1[eak]
+            i2, i3 = e0[ebk], e1[ebk]
+            a, b, c, d = ea_p[eak], eb_p[eak], ea_p[ebk], eb_p[ebk]
             s, t = _closest_edge_edge_st(a, b, c, d, edge_eps)
             sep = (a + s.unsqueeze(-1) * (b - a)) - (c + t.unsqueeze(-1) * (d - c))
             _accumulate_pairs([i0, i1, i2, i3], [1.0 - s, s, t - 1.0, -t], sep)
@@ -344,6 +352,9 @@ class Energy:
         self.faces_i32 = model.faces.int32()
         self.hinges_i32 = model.bending_indices.int32()
         self.edges_i32 = model.edges.int32()
+        n_verts = int(model.vertex_mass.shape[0])
+        zeros = jt.zeros((n_verts,), dtype=jt.float32)
+        self._gravity_vec = jt.stack((zeros, float(model.config.gravity) * model.vertex_mass, zeros), dim=-1)
 
     def _params(self, body_stiffness, cloth_stiffness):
         config = self.model.config
@@ -370,12 +381,8 @@ class Energy:
         disp = candidate - inertial
 
         v_in = (0.5 * inv_dt2 * mass * vec_norm_sq(disp)).sum()
-        g_tot = (inv_dt2 * mass).unsqueeze(-1) * disp
+        g_tot = (inv_dt2 * mass).unsqueeze(-1) * disp + self._gravity_vec
         v_gr = (float(config.gravity) * mass * candidate[:, 1]).sum()
-        g_tot = g_tot + jt.stack(
-            (jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)),
-            dim=-1,
-        )
 
         v_bc, v_bf, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
@@ -423,10 +430,7 @@ class Energy:
         v_in = (0.5 * inv_dt2 * mass * vec_norm_sq(disp)).sum()
         v_gr = (float(config.gravity) * mass * candidate[:, 1]).sum()
         g_in = (inv_dt2 * mass).unsqueeze(-1) * disp if differentiate else None
-        g_gr = (
-            jt.stack((jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)), dim=-1)
-            if differentiate else None
-        )
+        g_gr = self._gravity_vec if differentiate else None
 
         v_bc, v_bf, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
@@ -476,11 +480,7 @@ class Energy:
         inv_dt2 = 1.0 / (dt * dt)
         mass = self.model.vertex_mass
 
-        g_tot = (inv_dt2 * mass).unsqueeze(-1) * (candidate - inertial)
-        g_tot = g_tot + jt.stack(
-            (jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)),
-            dim=-1,
-        )
+        g_tot = (inv_dt2 * mass).unsqueeze(-1) * (candidate - inertial) + self._gravity_vec
 
         _, _, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
