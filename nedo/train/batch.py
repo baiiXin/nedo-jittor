@@ -1,5 +1,3 @@
-"""100% Pure-Jittor packed training batch execution (CPU & GPU, zero Warp/CUDA)."""
-
 from dataclasses import dataclass
 
 import jittor as jt
@@ -8,14 +6,18 @@ import numpy as np
 from ..collision.body import triangle_closest_point
 from ..collision.separators import _closest_edge_edge_st, separation_eps
 from ..energy.physical import Energy, _normal_derivative, _stretching_coefficients
-from ..nn.network import MeshGraph, _segment_reduce, forward_packed, packed_node_features
+from ..backend import is_acl, use_optimized
+from ..nn.network import MeshGraph, forward_packed, packed_node_features
 from ..ops import (
     as_var,
     bool_and,
     bool_not,
     bool_or,
+    safe_all,
     safe_isfinite,
+    safe_min,
     scatter_add_vec3,
+    segment_reduce_1d,
     to_numpy,
     vec_cross,
     vec_dot,
@@ -28,7 +30,6 @@ from ..state import History
 
 @dataclass
 class EpisodeCache:
-    """Reusable per-step gradient cache across consecutive optimizer iterations."""
 
     grad: jt.Var | None = None
     grad_key: tuple[float, float] | None = None
@@ -68,6 +69,38 @@ def join_graphs(graphs) -> MeshGraph:
         inv_degs.append(g_inv)
         v_off += g.vertices
         all_sym = all_sym and bool(g.symmetric)
+
+    gather_table = None
+    transpose_table = None
+    if graphs and all(g.gather_table is not None and g.transpose_table is not None for g in graphs):
+        d_max = max(int(g.gather_table.shape[1]) for g in graphs)
+        gt_parts = []
+        v_cur = 0
+        for g in graphs:
+            nv = g.vertices
+            gt = jt.where(g.gather_table < nv, g.gather_table + v_cur, v_off)
+            if int(gt.shape[1]) < d_max:
+                pad = jt.full((nv, d_max - int(gt.shape[1])), v_off, dtype=jt.int32)
+                gt = jt.concat((gt, pad), dim=1)
+            gt_parts.append(gt)
+            v_cur += nv
+        gather_table = jt.concat(gt_parts, dim=0)
+        if all_sym:
+            transpose_table = gather_table
+        else:
+            td_max = max(int(g.transpose_table.shape[1]) for g in graphs)
+            tt_parts = []
+            v_cur = 0
+            for g in graphs:
+                nv = g.vertices
+                tt = jt.where(g.transpose_table < nv, g.transpose_table + v_cur, v_off)
+                if int(tt.shape[1]) < td_max:
+                    pad = jt.full((nv, td_max - int(tt.shape[1])), v_off, dtype=jt.int32)
+                    tt = jt.concat((tt, pad), dim=1)
+                tt_parts.append(tt)
+                v_cur += nv
+            transpose_table = jt.concat(tt_parts, dim=0)
+
     return MeshGraph(
         neighbors=jt.concat(nbrs, dim=0) if nbrs else jt.empty((0,), dtype=jt.int32),
         row_ptr=None,
@@ -75,6 +108,8 @@ def join_graphs(graphs) -> MeshGraph:
         inv_degree=jt.concat(inv_degs, dim=0) if inv_degs else jt.empty((0, 1), dtype=jt.float32),
         num_vertices=v_off,
         symmetric=all_sym,
+        gather_table=gather_table,
+        transpose_table=transpose_table,
     )
 
 
@@ -126,11 +161,9 @@ def _can_pack_energy(group) -> bool:
 
 
 def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, need_value: bool):
-    """Evaluate total energy (optional) and analytical gradient across all B cloth episodes in one GPU pass."""
     b_size = len(group)
     n_verts = int(x.shape[0])
 
-    # Collect per-episode physical parameters into tiny (B,) arrays
     inv_dt2_np = np.empty(b_size, dtype=np.float32)
     grav_np = np.empty(b_size, dtype=np.float32)
     mu_np = np.empty(b_size, dtype=np.float32)
@@ -179,7 +212,6 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
     c_k_ep = as_var(c_k_np, jt.float32)
     c_fric_ep = as_var(c_fric_np, jt.float32)
 
-    # 1. Inertia + Gravity
     inertial = jt.concat([e.state.inertial for e in group], dim=0)
     current = jt.concat([e.state.positions for e in group], dim=0)
     mass = jt.concat([e.solver.model.vertex_mass for e in group], dim=0)
@@ -189,11 +221,10 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
     zeros_v = jt.zeros((n_verts,), dtype=jt.float32)
     g_tot = (inv_dt2_v * mass).unsqueeze(-1) * disp + jt.stack((zeros_v, grav_v * mass, zeros_v), dim=-1)
     totals = (
-        _segment_reduce(0.5 * inv_dt2_v * mass * vec_norm_sq(disp) + grav_v * mass * x[:, 1], "add", node_ids, b_size)
+        segment_reduce_1d(0.5 * inv_dt2_v * mass * vec_norm_sq(disp) + grav_v * mass * x[:, 1], "add", node_ids, b_size)
         if need_value else None
     )
 
-    # 2. Body Contact (all episodes packed)
     if has_any_body:
         b_pts_list, b_disp_list, b_norm_list = [], [], []
         for ep, sz in zip(group, sizes):
@@ -224,9 +255,8 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
         g_tot = g_tot + jt.where(active.unsqueeze(-1), f_grad - load.unsqueeze(-1) * b_norms, 0.0)
         if need_value:
             c_val = load * pen * (1.0 / 3.0)
-            totals = totals + _segment_reduce(jt.where(active, c_val + f_val, 0.0), "add", node_ids, b_size)
+            totals = totals + segment_reduce_1d(jt.where(active, c_val + f_val, 0.0), "add", node_ids, b_size)
 
-    # 3. Stretching (all faces packed)
     face_list, dm_list, area_list, face_counts = [], [], [], []
     v_off = 0
     for ep, sz in zip(group, sizes):
@@ -263,7 +293,7 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
             inv = vec_dot(f0, f0) + vec_dot(f1, f1)
             density = 0.5 * mu_f * (inv - 2.0 * ratio) + 0.5 * bulk_f * (ratio - 1.0) * (ratio - 1.0)
             density = jt.where(below, density + slope_f * (det - 1.0e-20), density)
-            totals = totals + _segment_reduce(area_all * density, "add", face_ep_ids, b_size)
+            totals = totals + segment_reduce_1d(area_all * density, "add", face_ep_ids, b_size)
 
         deriv = jt.where(below, slope_f, (bulk_f * (ratio - 1.0) - mu_f) / (2.0 * ratio))
         d2 = (2.0 * deriv).unsqueeze(-1)
@@ -273,14 +303,12 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
         p1 = area_u * (mu_u * f1 + d2 * vec_cross(cross, f0))
         g1 = p0 * dm00 + p1 * dm01
         g2 = p0 * dm10 + p1 * dm11
-        g_tot = (
-            g_tot
-            + scatter_add_vec3(fi, -g1 - g2, n_verts)
-            + scatter_add_vec3(fj, g1, n_verts)
-            + scatter_add_vec3(fk, g2, n_verts)
+        g_tot = g_tot + scatter_add_vec3(
+            jt.concat((fi, fj, fk), dim=0),
+            jt.concat((-g1 - g2, g1, g2), dim=0),
+            n_verts,
         )
 
-    # 4. Bending (all hinges packed)
     hinge_list, bw_list, hinge_counts = [], [], []
     v_off = 0
     for ep, sz in zip(group, sizes):
@@ -313,7 +341,7 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
 
         if need_value:
             hinge_ep_ids = as_var(np.repeat(np.arange(b_size, dtype=np.int32), hinge_counts), jt.int32)
-            totals = totals + _segment_reduce(
+            totals = totals + segment_reduce_1d(
                 jt.where(valid, 0.5 * bw_all * angle * angle, 0.0), "add", hinge_ep_ids, b_size,
             )
 
@@ -329,15 +357,17 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
         gc = vec_cross(d, g2)
         gd = vec_cross(g2, c)
         mask3 = valid.unsqueeze(-1)
-        g_tot = (
-            g_tot
-            + scatter_add_vec3(hi, jt.where(mask3, -ga - gb, 0.0), n_verts)
-            + scatter_add_vec3(hj, jt.where(mask3, -gc - gd, 0.0), n_verts)
-            + scatter_add_vec3(hk, jt.where(mask3, ga + gd - ge, 0.0), n_verts)
-            + scatter_add_vec3(hl, jt.where(mask3, gb + gc + ge, 0.0), n_verts)
+        g_tot = g_tot + scatter_add_vec3(
+            jt.concat((hi, hj, hk, hl), dim=0),
+            jt.concat((
+                jt.where(mask3, -ga - gb, 0.0),
+                jt.where(mask3, -gc - gd, 0.0),
+                jt.where(mask3, ga + gd - ge, 0.0),
+                jt.where(mask3, gb + gc + ge, 0.0),
+            ), dim=0),
+            n_verts,
         )
 
-    # 5. Cloth Contact (all VT and EE pairs packed across active episodes)
     vt_v_list, vt_f_list, vt_counts = [], [], []
     ee_a_list, ee_b_list, ee_counts = [], [], []
     edge_list = []
@@ -380,7 +410,7 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
             rad_p = c_rad_ep[pair_ep_ids]
             in_range = bool_and(finite, dist < rad_p)
             if need_value:
-                totals = totals + _segment_reduce(jt.where(bool_not(finite), dist, 0.0), "add", pair_ep_ids, b_size)
+                totals = totals + segment_reduce_1d(jt.where(bool_not(finite), dist, 0.0), "add", pair_ep_ids, b_size)
             a_idx = jt.where(in_range)[0]
             if int(a_idx.numel()) == 0:
                 return
@@ -407,10 +437,11 @@ def _evaluate_packed_batch(group, sizes, keys, x: jt.Var, node_ids: jt.Var, *, n
             work_a, slip_g_a = _friction_work_vec(rel, norm_a, fric_a * load_a, eps_a)
 
             if need_value:
-                totals = totals + _segment_reduce(val_a + work_a, "add", ep_a, b_size)
+                totals = totals + segment_reduce_1d(val_a + work_a, "add", ep_a, b_size)
             tot_force = slip_g_a - load_a.unsqueeze(-1) * norm_a
-            for cid, cw in zip(ids_a, w_a):
-                g_tot = g_tot + scatter_add_vec3(cid, cw.unsqueeze(-1) * tot_force, n_verts)
+            all_ids = jt.concat(ids_a, dim=0)
+            all_w = jt.concat(w_a, dim=0).unsqueeze(-1)
+            g_tot = g_tot + scatter_add_vec3(all_ids, all_w * jt.concat([tot_force] * len(ids_a), dim=0), n_verts)
 
         if vt_v_list:
             v_ids = jt.concat(vt_v_list, dim=0)
@@ -478,9 +509,8 @@ class TrainingBatch:
         params = list(self.network.parameters())
         loss = losses.sum()
         grads = jt.grad(loss, params)
-        # Single fused GPU finiteness check across all parameter gradients (1 host sync instead of 24)
-        non_empty = [safe_isfinite(g).all().int32() for g in grads if int(g.numel()) > 0]
-        finite = bool(jt.stack(non_empty, dim=0).min().item()) if non_empty else True
+        non_empty = [safe_all(safe_isfinite(g)).int32() for g in grads if int(g.numel()) > 0]
+        finite = bool(safe_min(jt.stack(non_empty, dim=0)).item()) if non_empty else True
         return completed, losses.detach(), finite, grads
 
     def iterate(self, episodes, selected, *, body_stiffness, cloth_stiffness):
@@ -512,9 +542,8 @@ class TrainingBatch:
         lengths = as_var(np.asarray(sizes, dtype=np.int64), jt.int64)
         node_ids = _build_node_ids(sizes)
         keys = [(float(body_stiffness), float(cloth_stiffness) if e.cloth_contact else 0.0) for e in group]
-        can_pack = _can_pack_energy(group)
+        can_pack = (use_optimized() or is_acl()) and _can_pack_energy(group)
 
-        # Compute per-episode input gradients (using cache when valid; packed GPU pass on full cache miss)
         cache_hits = [
             (getattr(e, "_cache", None) is not None and e._cache.grad_key == key and e._cache.grad is not None)
             for e, key in zip(group, keys)
@@ -562,7 +591,6 @@ class TrainingBatch:
             proposal = proposal.clone()
             proposal[pins] = targets
 
-        # Compute post-step total energy + analytical gradient (packed GPU pass when homogeneous cloth batch)
         with jt.no_grad():
             prop_det = proposal.detach()
             if can_pack:
@@ -592,16 +620,16 @@ class TrainingBatch:
                 proposal_grad = jt.concat(pgrad_list, dim=0)
         after = _TotalEnergy.apply(proposal, after_raw, proposal_grad, node_ids)
 
-        # On-GPU stability check per episode (copies only B booleans instead of entire proposal tensor)
         tiny = float(np.finfo(np.float32).tiny)
         prop_v_ok = safe_isfinite(prop_det).int32().min(dim=-1)
-        prop_ep_ok = _segment_reduce(prop_v_ok, "minimum", node_ids, b_size) > 0
+        prop_ep_ok = segment_reduce_1d((1 - prop_v_ok).float32(), "add", node_ids, b_size) == 0
         ls_flat = log_scales.detach().reshape(b_size, -1)
         ls_ep_ok = bool_and(safe_isfinite(ls_flat), jt.exp(ls_flat) >= tiny).int32().min(dim=-1) > 0
         ep_ok_jt = bool_and(safe_isfinite(after_raw), ls_ep_ok, prop_ep_ok)
         episode_ok = to_numpy(ep_ok_jt).astype(bool).tolist()
 
         if not all(episode_ok):
+            # Re-run only the finite subset as a clean batch; zeroing weights does not isolate NaN grads.
             valid_selected = [index for index, ok in zip(selected, episode_ok) if ok]
             return self.iterate(
                 episodes, valid_selected,

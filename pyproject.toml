@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nedo-jittor-pure"
-version = "0.1.0"
-description = "100% Pure-Jittor implementation of NeDO (CPU & multi-backend GPU compatible, zero PyTorch/Triton/Warp/custom CUDA)"
+name = "nedo-jittor"
+version = "0.2.0"
+description = "Cross-hardware Jittor implementation of Neural Deformable Optimizer (NeDO)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -23,6 +23,12 @@ render = [
     "imageio>=2.34",
     "imageio-ffmpeg>=0.5",
 ]
+dev = [
+    "pytest>=8.0",
+]
 
 [tool.setuptools.packages.find]
-include = ["nedo*", "examples*"]
+include = ["nedo*", "examples*", "bench*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

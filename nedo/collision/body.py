@@ -1,11 +1,27 @@
-"""100% Pure-Jittor closest-point and signed-distance body contact queries (CPU & GPU)."""
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+# Adapted and modified from Newton (https://github.com/newton-physics/newton).
 
 import jittor as jt
 import numpy as np
 from trimesh.geometry import faces_to_edges
 from trimesh.graph import connected_component_labels
 
-from ..ops import as_var, bool_and, bool_or, safe_searchsorted, scatter_add_vec3, to_numpy, vec_cross, vec_dot, vec_norm, vec_norm_sq, vec_normalize
+from ..backend import is_acl, record_host_op, use_optimized
+from ..ops import (
+    StaticGatherScatter,
+    as_var,
+    bool_and,
+    bool_or,
+    expand_slots,
+    scatter_add_vec3,
+    to_numpy,
+    vec_cross,
+    vec_dot,
+    vec_norm,
+    vec_norm_sq,
+    vec_normalize,
+)
 from ..state import BodyContact, ContactPlanes
 
 _TINY_MESH_FACES = 32
@@ -34,11 +50,6 @@ def _point_segment_closest(p: jt.Var, a: jt.Var, b: jt.Var):
 
 
 def triangle_closest_point(a: jt.Var, b: jt.Var, c: jt.Var, p: jt.Var):
-    """Vectorized exact closest point and barycentric coordinates on triangle (a, b, c) for point p.
-
-    Supports any matching leading batch shape (..., 3).
-    Returns (closest (..., 3), bary (..., 3)).
-    """
     ab = b - a
     ac = c - a
     normal = vec_cross(ab, ac)
@@ -54,7 +65,6 @@ def triangle_closest_point(a: jt.Var, b: jt.Var, c: jt.Var, p: jt.Var):
     in_pt = a + v.unsqueeze(-1) * ab + w.unsqueeze(-1) * ac
     in_bary = jt.stack((u, v, w), dim=-1)
 
-    # Edge candidates: (a, b), (b, c), (c, a)
     p01, t01, d01 = _point_segment_closest(p, a, b)
     p12, t12, d12 = _point_segment_closest(p, b, c)
     p20, t20, d20 = _point_segment_closest(p, c, a)
@@ -64,7 +74,6 @@ def triangle_closest_point(a: jt.Var, b: jt.Var, c: jt.Var, p: jt.Var):
     b12 = jt.stack((zeros, 1.0 - t12, t12), dim=-1)
     b20 = jt.stack((t20, zeros, 1.0 - t20), dim=-1)
 
-    # Match vertex `a` tie-breaking with Warp's triangle_closest_point
     best_d = vec_norm_sq(pa)
     best_p = a
     best_b = jt.stack((jt.ones_like(t01), zeros, zeros), dim=-1)
@@ -105,7 +114,6 @@ def _split_components_np(faces_np: np.ndarray) -> list[tuple[np.ndarray, np.ndar
 
 
 def _build_edge_adjacency_np(faces_np: np.ndarray) -> np.ndarray:
-    """For each face f and local edge k in {(0,1), (1,2), (2,0)}, return opposite face id or -1."""
     nf = len(faces_np)
     opp = np.full((nf, 3), -1, dtype=np.int32)
     edge_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
@@ -130,13 +138,6 @@ def _angle_between(u: jt.Var, v: jt.Var) -> jt.Var:
 
 
 class _BodyComponentMesh:
-    """Pure-Jittor exact closest-point + angle-weighted pseudo-normal acceleration structure.
-
-    Uses the exact barycentric distance lower bound:
-        ||p - q||^2 >= min(||p - a||^2, ||p - b||^2, ||p - c||^2) - (1/3) * L_max(T)^2
-    to prune candidate triangles via a single centered-GEMM vertex-ball query, guaranteeing
-    100% exact closest-point results across all distances without O(N*F) brute force.
-    """
 
     def __init__(self, faces_np: np.ndarray, global_face_ids: np.ndarray | None = None):
         self.faces_np = faces_np.astype(np.int32, copy=False)
@@ -152,7 +153,6 @@ class _BodyComponentMesh:
         self.n_active = int(len(active_verts_np))
         self.max_vert = int(active_verts_np.max()) + 1 if self.n_active > 0 else 0
 
-        # Precompute local vertex -> incident faces adjacency for exact vertex-ball expansion
         self._local_faces = None
         self._pad_faces = None
         self._v_starts = None
@@ -186,8 +186,8 @@ class _BodyComponentMesh:
         opp_np = _build_edge_adjacency_np(self.faces_np)
         self.opp_face = as_var(opp_np, jt.int32)
         self.has_opp = as_var(opp_np >= 0, jt.bool)
+        self._vn_scatter = StaticGatherScatter(self.faces_np.ravel(), self.max_vert)
 
-        # Dynamic per-frame cached data (populated on refit)
         self._body = None
         self._pa = None
         self._pb = None
@@ -211,7 +211,6 @@ class _BodyComponentMesh:
         self._normals_ready = False
 
     def refit_bounds(self, body: jt.Var):
-        """Lightweight per-frame update of triangle vertices and component AABB only."""
         self._body = body
         self._normals_ready = False
         f0 = self.faces[:, 0]
@@ -232,7 +231,6 @@ class _BodyComponentMesh:
         self._bound_hi = tri_hi.max(dim=0)
 
     def _ensure_refit_full(self):
-        """Lazily populate active vertex GEMM buffers, barycentric padding, and pseudo-normals."""
         if self._normals_ready:
             return
         body = self._body
@@ -241,7 +239,6 @@ class _BodyComponentMesh:
         f2 = self.faces[:, 2]
         pa, pb, pc = self._pa, self._pb, self._pc
 
-        # Centered active vertices for fast GEMM vertex-ball queries
         active_pos = body[self.active_verts]
         self._active_pos = active_pos
         v_origin = active_pos.mean(dim=0, keepdims=True)
@@ -251,35 +248,42 @@ class _BodyComponentMesh:
         self._v_nsq = v_nsq
         self._v_c_t = v_c.transpose(1, 0)
 
-        # Angle-weighted pseudo-normals (Baerentzen & Aanaes 2005)
         ab = pb - pa
         ac = pc - pa
         bc = pc - pb
         fn = vec_normalize(vec_cross(ab, ac))
         self._face_normals = fn
 
-        # Pre-fold per-vertex barycentric padding + fp32 GEMM tolerance: (1/3)*L^2 + 1e-5*v_nsq + 1e-5 + 1e-6
+        # Pre-fold per-vertex barycentric padding + GEMM tolerance (conservative on ACL HF32 Cube)
         if self._local_faces is not None:
             l2_face = jt.maximum(vec_norm_sq(ab), jt.maximum(vec_norm_sq(ac), vec_norm_sq(bc))) * (1.0 / 3.0)
-            lf_flat = self._local_faces.reshape(-1)
-            l2_rep = l2_face.unsqueeze(1).broadcast((self.nf, 3)).reshape(-1)
-            v_pad_sq = l2_rep.reindex_reduce(
-                "maximum", [self.n_active], ["@e0(i0)"], extras=[lf_flat],
-            )
-            self._v_pad_tol = v_pad_sq + v_nsq * 1.0e-5 + 1.1e-5
+            if is_acl():
+                record_host_op("body_vpad_max")
+                l2_np = to_numpy(l2_face).astype(np.float32, copy=False)
+                lf_np = to_numpy(self._local_faces).astype(np.int64, copy=False)
+                v_pad_np = np.zeros((self.n_active,), dtype=np.float32)
+                np.maximum.at(v_pad_np, lf_np.ravel(), np.repeat(l2_np, 3))
+                v_pad_sq = as_var(v_pad_np, jt.float32)
+                self._v_pad_tol = v_pad_sq + v_nsq * 6.0e-4 + 6.0e-4
+            else:
+                lf_flat = self._local_faces.reshape(-1)
+                l2_rep = l2_face.unsqueeze(1).broadcast((self.nf, 3)).reshape(-1)
+                v_pad_sq = l2_rep.reindex_reduce(
+                    "maximum", [self.n_active], ["@e0(i0)"], extras=[lf_flat],
+                )
+                self._v_pad_tol = v_pad_sq + v_nsq * 1.0e-5 + 1.1e-5
 
         ang0 = _angle_between(ab, ac).unsqueeze(-1)
         ang1 = _angle_between(-ab, bc).unsqueeze(-1)
         ang2 = _angle_between(-ac, -bc).unsqueeze(-1)
         n_v = max(int(body.shape[0]), self.max_vert)
-        vn_raw = (
-            scatter_add_vec3(f0, fn * ang0, n_v)
-            + scatter_add_vec3(f1, fn * ang1, n_v)
-            + scatter_add_vec3(f2, fn * ang2, n_v)
+        vn_raw = self._vn_scatter.scatter_add_vec3(
+            jt.stack((fn * ang0, fn * ang1, fn * ang2), dim=1)
         )
+        if n_v > self.max_vert:
+            vn_raw = jt.concat((vn_raw, jt.zeros((n_v - self.max_vert, 3), dtype=jt.float32)), dim=0)
         self._vertex_normals = vec_normalize(vn_raw)
 
-        # Edge pseudo-normals: (F, 3, 3) for edges (0:ab, 1:bc, 2:ca)
         opp_clamped = jt.maximum(self.opp_face, 0)
         opp_fn = fn[opp_clamped]
         en_raw = jt.where(
@@ -304,11 +308,9 @@ class _BodyComponentMesh:
         best_face: jt.Var,
         cull_d2: jt.Var | None = None,
     ):
-        """Evaluate exact triangle_closest_point on candidate (q_idx, tri_idx) pairs and update best_d2/best_face."""
         if int(q_idx.numel()) == 0:
             return best_d2, best_face
 
-        # Fused 1D AABB cull before exact triangle_closest_point (avoids (M, 3) intermediate)
         p_c = pts[q_idx]
         t_lo = self._tri_lo[tri_idx]
         t_hi = self._tri_hi[tri_idx]
@@ -327,12 +329,29 @@ class _BodyComponentMesh:
         cl, _ = triangle_closest_point(self._pa[t_k], self._pb[t_k], self._pc[t_k], p_k)
         d2 = vec_norm_sq(p_k - cl)
 
+        if is_acl():
+            record_host_op("body_reduce_min")
+            q_np = to_numpy(q_k).astype(np.int64, copy=False)
+            t_np = to_numpy(t_k).astype(np.int32, copy=False)
+            d2_np = to_numpy(d2).astype(np.float32, copy=False)
+            bd2_np = to_numpy(best_d2).astype(np.float32, copy=True)
+            bf_np = to_numpy(best_face).astype(np.int32, copy=True)
+            min_d2_np = np.full((n_pts,), np.float32(1.0e32), dtype=np.float32)
+            np.minimum.at(min_d2_np, q_np, d2_np)
+            improved_np = (min_d2_np < 1.0e30) & ((bf_np < 0) | (min_d2_np < bd2_np))
+            new_bd2_np = np.where(improved_np, min_d2_np, bd2_np)
+            is_win_np = (d2_np <= new_bd2_np[q_np] * np.float32(1.0 + 1e-6) + np.float32(1e-12)) & improved_np[q_np]
+            if np.any(is_win_np):
+                win_face_np = np.full((n_pts,), np.int32(2147483647), dtype=np.int32)
+                np.minimum.at(win_face_np, q_np[is_win_np], t_np[is_win_np])
+                bf_np = np.where(improved_np, win_face_np, bf_np)
+            return as_var(new_bd2_np, jt.float32), as_var(bf_np, jt.int32)
+
         min_d2 = d2.reindex_reduce("minimum", [n_pts], ["@e0(i0)"], extras=[q_k])
         has_hit = min_d2 < 1.0e30
         improved = bool_and(has_hit, bool_or(best_face < 0, min_d2 < best_d2))
         new_best_d2 = jt.where(improved, min_d2, best_d2)
 
-        # Deterministic minimum face id among ties
         is_win = bool_and(d2 <= new_best_d2[q_k] * (1.0 + 1e-6) + 1e-12, improved[q_k])
         win_idx = jt.where(is_win)[0]
         if int(win_idx.numel()) > 0:
@@ -343,7 +362,6 @@ class _BodyComponentMesh:
         return new_best_d2, best_face
 
     def _query_tiny(self, pts: jt.Var, best_d2: jt.Var, best_face: jt.Var):
-        """Vectorized single-pass exact query for tiny components (nf <= 32)."""
         n_pts = int(pts.shape[0])
         nf = self.nf
         chunk = max(1, min(n_pts, (2_000_000 if jt.flags.use_cuda else 200_000) // max(nf, 1)))
@@ -378,7 +396,6 @@ class _BodyComponentMesh:
         if int(hq.numel()) == 0:
             return best_d2, best_face
 
-        # Fast path: O(1) padded gather when max vertex degree <= 12 (no cumsum / searchsorted)
         if self._pad_faces is not None:
             pf = self._pad_faces[hv]  # (H, D)
             q_rep = hq.unsqueeze(1).broadcast(pf.shape).reshape(-1)
@@ -390,7 +407,6 @@ class _BodyComponentMesh:
                 pts, q_rep[valid], f_flat[valid], n_pts, best_d2, best_face, cull_d2=cull_d2,
             )
 
-        # General path: CSR vertex-to-face expansion (handles high-degree pole vertices cleanly)
         b_starts = self._v_starts[hv]
         b_counts = self._v_counts[hv]
         cum_all = jt.cumsum(b_counts, dim=0)
@@ -400,10 +416,8 @@ class _BodyComponentMesh:
 
         budget = 8_000_000 if jt.flags.use_cuda else 1_000_000
         if total_all <= budget:
-            cum0 = jt.concat((jt.zeros((1,), dtype=jt.int32), cum_all), dim=0)
-            k = jt.arange(0, total_all, dtype=jt.int32)
-            slot = safe_searchsorted(cum_all, k, right=True)
-            tri_idx = self._v_faces[b_starts[slot] + (k - cum0[slot])]
+            slot, local = expand_slots(b_counts, cum_all, total_all)
+            tri_idx = self._v_faces[b_starts[slot] + local]
             q_idx = hq[slot]
             return self._reduce_candidates(
                 pts, q_idx, tri_idx, n_pts, best_d2, best_face, cull_d2=cull_d2,
@@ -423,10 +437,8 @@ class _BodyComponentMesh:
             sub_c = b_counts[s0:s1]
             sub_q = hq[s0:s1]
             cum = jt.cumsum(sub_c, dim=0)
-            cum0 = jt.concat((jt.zeros((1,), dtype=jt.int32), cum), dim=0)
-            k = jt.arange(0, batch_total, dtype=jt.int32)
-            slot = safe_searchsorted(cum, k, right=True)
-            tri_idx = self._v_faces[sub_s[slot] + (k - cum0[slot])]
+            slot, local = expand_slots(sub_c, cum, batch_total)
+            tri_idx = self._v_faces[sub_s[slot] + local]
             q_idx = sub_q[slot]
             best_d2, best_face = self._reduce_candidates(
                 pts, q_idx, tri_idx, n_pts, best_d2, best_face, cull_d2=cull_d2,
@@ -436,7 +448,6 @@ class _BodyComponentMesh:
         return best_d2, best_face
 
     def _query_vertex_ball(self, pts: jt.Var, best_d2: jt.Var, best_face: jt.Var):
-        """100% exact vertex-ball GEMM query across all active vertices and incident triangles."""
         n_pts = int(pts.shape[0])
         v_pos = self._active_pos
         v_origin = self._v_origin
@@ -444,7 +455,6 @@ class _BodyComponentMesh:
         v_c_t = self._v_c_t
         v_pad_tol = self._v_pad_tol
 
-        # Keep (chunk * n_active) within ~32M floats (128 MB) on GPU / ~2M floats on CPU
         pair_budget = 32_000_000 if jt.flags.use_cuda else 2_000_000
         chunk = max(1, min(n_pts, pair_budget // max(self.n_active, 1)))
 
@@ -463,8 +473,8 @@ class _BodyComponentMesh:
             bound_d2 = jt.minimum(best_d2[s:e], exact_d2)
             cull_parts.append(bound_d2 * 1.001 + 1.0e-6)
 
-            # Row bound includes p_nsq fp32 GEMM tolerance; col bound v_pad_tol includes v_nsq tol + (1/3)*L^2
-            row_thresh = bound_d2.unsqueeze(1) + p_nsq * 1.0e-5
+            gemm_tol = 6.0e-4 if is_acl() else 1.0e-5
+            row_thresh = bound_d2.unsqueeze(1) + p_nsq * gemm_tol
             hb, hv = jt.where(dist_sq <= row_thresh + v_pad_tol.unsqueeze(0))
             if int(hb.numel()) > 0:
                 q_hits.append(hb.int32() + s)
@@ -487,7 +497,6 @@ class _BodyComponentMesh:
         cull_radius: float = 0.0,
         prev_faces: jt.Var | None = None,
     ):
-        """Query closest points, outward normals, motion, and signed clearance on this component."""
         n = int(candidate.shape[0])
         up = _up_vec()
         if n == 0 or self.nf == 0:
@@ -500,7 +509,7 @@ class _BodyComponentMesh:
                 jt.full((n,), float(max_dist), dtype=jt.float32),
             )
 
-        # Optional bounding-box cull (runs before full normal/padding refit so far components cost ~0)
+        cull_radius = cull_radius if use_optimized() else 0.0
         if cull_radius > 0.0:
             lo = self._bound_lo - float(cull_radius)
             hi = self._bound_hi + float(cull_radius)
@@ -533,7 +542,6 @@ class _BodyComponentMesh:
         best_d2 = max_r * max_r
         best_face = jt.full((n_act,), -1, dtype=jt.int32)
 
-        # Tighten search radius using temporal hint if provided
         if prev_faces is not None:
             hint = prev_faces[active_idx] if n_act < n else prev_faces
             valid_hint = bool_and(hint >= 0, hint < self.nf)
@@ -546,21 +554,17 @@ class _BodyComponentMesh:
                 hd = jt.sqrt(hd2)
                 hr = jt.minimum(float(max_dist), hd * 1.001 + 1.0e-4)
                 hr2 = hr * hr
-                new_d2 = hr2.reindex_reduce("minimum", [n_act], ["@e0(i0)"], extras=[vh_idx])
-                improved_h = new_d2 < best_d2
-                best_d2 = jt.where(improved_h, new_d2, best_d2)
-                best_face = jt.where(
-                    improved_h,
-                    hf.reindex_reduce("minimum", [n_act], ["@e0(i0)"], extras=[vh_idx]),
-                    best_face,
-                )
+                imp_h = hr2 < best_d2[vh_idx]
+                best_d2 = best_d2.clone()
+                best_face = best_face.clone()
+                best_d2[vh_idx] = jt.where(imp_h, hr2, best_d2[vh_idx])
+                best_face[vh_idx] = jt.where(imp_h, hf, best_face[vh_idx])
 
-        if self.nf <= _TINY_MESH_FACES:
+        if self.nf <= _TINY_MESH_FACES or not use_optimized():
             best_d2, best_face = self._query_tiny(pts, best_d2, best_face)
         else:
             best_d2, best_face = self._query_vertex_ball(pts, best_d2, best_face)
 
-        # Compute final closest point, barycentric, angle-weighted pseudo-normal sign, outward normal, motion, clearance
         found = best_face >= 0
         safe_face = jt.maximum(best_face, 0)
         fa = self.faces[safe_face, 0]
@@ -575,7 +579,6 @@ class _BodyComponentMesh:
         v = bary[:, 1]
         w = bary[:, 2]
         eps_b = 1.0e-5
-        # Select feature pseudo-normal (vertex > edge > face)
         pseudo_n = self._face_normals[safe_face]
         e_n = self._edge_normals[safe_face]  # (n_act, 3, 3)
         pseudo_n = jt.where((w < eps_b).unsqueeze(-1), e_n[:, 0], pseudo_n)
@@ -601,7 +604,6 @@ class _BodyComponentMesh:
         )
         clearance = sign * length
 
-        # Check final distance against max_dist
         found = bool_and(found, length <= float(max_dist))
         default_pt = pts - 1.0e8 * up
         closest = jt.where(found.unsqueeze(-1), closest, default_pt)
@@ -616,7 +618,6 @@ class _BodyComponentMesh:
                 prev_faces.assign(jt.where(found, best_face, jt.full((n,), -1, dtype=jt.int32)))
             return closest, motion, face_out, bary, normal, clearance
 
-        # Scatter back into full length-n arrays
         full_pt = (candidate - 1.0e8 * up).clone()
         full_mot = jt.zeros((n, 3), dtype=jt.float32)
         full_face = jt.full((n,), -1, dtype=jt.int64)
@@ -637,7 +638,7 @@ class _BodyComponentMesh:
 
 
 class BodyContactQuery:
-    """Closest-point body contact queries across single or multi-component collider meshes."""
+    """Closest-point and signed-distance body contact queries."""
 
     def __init__(self, body_faces: jt.Var):
         faces_np = to_numpy(body_faces).astype(np.int32)
@@ -654,7 +655,6 @@ class BodyContactQuery:
         else:
             self.components = [as_var(c_faces, jt.int32) for c_faces, _ in comp_list]
             self._comp_meshes = [_BodyComponentMesh(c_faces, g_ids) for c_faces, g_ids in comp_list]
-            # Multi-component full-mesh queries reduce directly over _comp_meshes (zero redundant refit/query)
             self._full_mesh = None
 
     def reset_mesh(self):
@@ -703,7 +703,6 @@ class BodyContactQuery:
             )
             return BodyContact.single(pts, mot, fids, bary, norms, clr)
 
-        # Query each disjoint component once and derive full-mesh closest point via exact argmin
         c_pts, c_mot, c_fids, c_bary, c_norms, c_clr = [], [], [], [], [], []
         for mesh in self._comp_meshes:
             p, m, f_loc, b, nrm, clr = mesh.query(
@@ -735,14 +734,16 @@ class BodyContactQuery:
         best_c, _ = jt.argmin(all_dist, dim=1)
         idx_n = jt.arange(n, dtype=jt.int32)
         best_c_i32 = best_c.int32()
+        k_cnt = len(self._comp_meshes)
+        flat_idx = idx_n * k_cnt + best_c_i32
 
         return BodyContact(
-            all_pts[idx_n, best_c_i32],
-            all_mot[idx_n, best_c_i32],
-            all_fids[idx_n, best_c_i32],
-            all_bary[idx_n, best_c_i32],
-            all_norms[idx_n, best_c_i32],
-            all_clr[idx_n, best_c_i32],
+            all_pts.reshape(-1, 3)[flat_idx],
+            all_mot.reshape(-1, 3)[flat_idx],
+            all_fids.reshape(-1)[flat_idx],
+            all_bary.reshape(-1, 3)[flat_idx],
+            all_norms.reshape(-1, 3)[flat_idx],
+            all_clr.reshape(-1)[flat_idx],
             all_pts,
             all_mot,
             all_norms,

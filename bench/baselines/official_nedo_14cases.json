@@ -1,0 +1,825 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "https://github.com/zhojyu/nedo",
+  "upstream_commit": "5f9e94f583e08d7ce4c195ea3aca3c5883dafaa4",
+  "reference_hardware": "NVIDIA GeForce RTX 4090 (PyTorch + torch.compile + Triton + Warp)",
+  "weights_file": "checkpoints/2026-12-05.pt",
+  "weights_sha256": "2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f",
+  "excluded_cases": [
+    "kick"
+  ],
+  "tolerances": {
+    "max_bad_edge_fraction": 0.002,
+    "edge_p99_rel_tol": 0.15,
+    "edge_p99_abs_tol": 0.12
+  },
+  "total_sim_seconds": 210.068,
+  "cases": {
+    "beam-mass-ratio": {
+      "steps": 240,
+      "sim_seconds": 2.752,
+      "edge_p99": 1.02216,
+      "edge_max": 1.02323,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.0,
+        "bending": 0.0,
+        "gravity": -1.129681,
+        "body_contact": 0.0,
+        "body_friction": 0.0,
+        "cloth_contact": 0.0,
+        "cloth_friction": 0.0,
+        "tet_elasticity": 0.008758
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.02177
+        },
+        {
+          "step": 60,
+          "edge_p99": 1.02218
+        },
+        {
+          "step": 90,
+          "edge_p99": 1.02217
+        },
+        {
+          "step": 120,
+          "edge_p99": 1.02218
+        },
+        {
+          "step": 150,
+          "edge_p99": 1.02218
+        },
+        {
+          "step": 180,
+          "edge_p99": 1.02217
+        },
+        {
+          "step": 210,
+          "edge_p99": 1.02217
+        },
+        {
+          "step": 240,
+          "edge_p99": 1.02216
+        }
+      ]
+    },
+    "beam-stiffness-ratio": {
+      "steps": 240,
+      "sim_seconds": 2.382,
+      "edge_p99": 1.88405,
+      "edge_max": 2.41548,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.0,
+        "bending": 0.0,
+        "gravity": -2.062962,
+        "body_contact": 0.0,
+        "body_friction": 0.0,
+        "cloth_contact": 0.0,
+        "cloth_friction": 0.0,
+        "tet_elasticity": 0.37947
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.44472
+        },
+        {
+          "step": 60,
+          "edge_p99": 1.64038
+        },
+        {
+          "step": 90,
+          "edge_p99": 1.76144
+        },
+        {
+          "step": 120,
+          "edge_p99": 1.82252
+        },
+        {
+          "step": 150,
+          "edge_p99": 1.85378
+        },
+        {
+          "step": 180,
+          "edge_p99": 1.86977
+        },
+        {
+          "step": 210,
+          "edge_p99": 1.87923
+        },
+        {
+          "step": 240,
+          "edge_p99": 1.88405
+        }
+      ]
+    },
+    "teapot-flat": {
+      "steps": 480,
+      "sim_seconds": 1.034,
+      "edge_p99": 1.00001,
+      "edge_max": 1.00008,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.0,
+        "bending": 0.0,
+        "gravity": 0.0,
+        "body_contact": 0.0,
+        "body_friction": 0.0,
+        "cloth_contact": 0.0,
+        "cloth_friction": 0.0,
+        "tet_elasticity": 0.0
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.01605
+        },
+        {
+          "step": 90,
+          "edge_p99": 1.00066
+        },
+        {
+          "step": 150,
+          "edge_p99": 1.00008
+        },
+        {
+          "step": 210,
+          "edge_p99": 1.0
+        },
+        {
+          "step": 270,
+          "edge_p99": 1.00001
+        },
+        {
+          "step": 330,
+          "edge_p99": 1.00001
+        },
+        {
+          "step": 390,
+          "edge_p99": 1.00011
+        },
+        {
+          "step": 450,
+          "edge_p99": 1.00001
+        },
+        {
+          "step": 480,
+          "edge_p99": 1.00001
+        }
+      ]
+    },
+    "teapot-random": {
+      "steps": 1200,
+      "sim_seconds": 2.554,
+      "edge_p99": 1.00014,
+      "edge_max": 1.0004,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.0,
+        "bending": 0.0,
+        "gravity": 0.0,
+        "body_contact": 0.0,
+        "body_friction": 0.0,
+        "cloth_contact": 0.0,
+        "cloth_friction": 0.0,
+        "tet_elasticity": 2e-06
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.18226
+        },
+        {
+          "step": 180,
+          "edge_p99": 1.00008
+        },
+        {
+          "step": 330,
+          "edge_p99": 1.00033
+        },
+        {
+          "step": 480,
+          "edge_p99": 1.00129
+        },
+        {
+          "step": 630,
+          "edge_p99": 1.00019
+        },
+        {
+          "step": 780,
+          "edge_p99": 1.00034
+        },
+        {
+          "step": 930,
+          "edge_p99": 1.00072
+        },
+        {
+          "step": 1080,
+          "edge_p99": 1.00048
+        },
+        {
+          "step": 1200,
+          "edge_p99": 1.00014
+        }
+      ]
+    },
+    "squishy-ball": {
+      "steps": 1200,
+      "sim_seconds": 11.349,
+      "edge_p99": 1.10265,
+      "edge_max": 1.46765,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 2.8e-05,
+        "stretching": 0.0,
+        "bending": 0.0,
+        "gravity": 1.734168,
+        "body_contact": 0.003815,
+        "body_friction": 7e-06,
+        "cloth_contact": 0.003379,
+        "cloth_friction": 7.4e-05,
+        "tet_elasticity": 0.33858
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.00321
+        },
+        {
+          "step": 180,
+          "edge_p99": 1.09046
+        },
+        {
+          "step": 330,
+          "edge_p99": 1.09096
+        },
+        {
+          "step": 480,
+          "edge_p99": 1.0858
+        },
+        {
+          "step": 630,
+          "edge_p99": 1.09467
+        },
+        {
+          "step": 780,
+          "edge_p99": 1.10046
+        },
+        {
+          "step": 930,
+          "edge_p99": 1.10019
+        },
+        {
+          "step": 1080,
+          "edge_p99": 1.09955
+        },
+        {
+          "step": 1200,
+          "edge_p99": 1.10265
+        }
+      ]
+    },
+    "twist": {
+      "steps": 10801,
+      "sim_seconds": 14.738,
+      "edge_p99": 1.7902,
+      "edge_max": 2.87811,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.000152,
+        "stretching": 12.883524,
+        "bending": 0.582998,
+        "gravity": 0.0,
+        "body_contact": 0.0,
+        "body_friction": 0.0,
+        "cloth_contact": 0.499843,
+        "cloth_friction": 0.000386
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.00662
+        },
+        {
+          "step": 1380,
+          "edge_p99": 1.24738
+        },
+        {
+          "step": 2730,
+          "edge_p99": 1.30577
+        },
+        {
+          "step": 4080,
+          "edge_p99": 1.34788
+        },
+        {
+          "step": 5430,
+          "edge_p99": 1.4138
+        },
+        {
+          "step": 6780,
+          "edge_p99": 1.45765
+        },
+        {
+          "step": 8130,
+          "edge_p99": 1.53602
+        },
+        {
+          "step": 9480,
+          "edge_p99": 1.63482
+        },
+        {
+          "step": 10801,
+          "edge_p99": 1.7902
+        }
+      ]
+    },
+    "sphere": {
+      "steps": 1800,
+      "sim_seconds": 8.474,
+      "edge_p99": 1.06348,
+      "edge_max": 1.13161,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.194442,
+        "bending": 0.230351,
+        "gravity": 3.102051,
+        "body_contact": 0.003721,
+        "body_friction": 1.7e-05,
+        "cloth_contact": 0.004323,
+        "cloth_friction": 1.6e-05
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.06851
+        },
+        {
+          "step": 240,
+          "edge_p99": 1.05696
+        },
+        {
+          "step": 420,
+          "edge_p99": 1.05722
+        },
+        {
+          "step": 600,
+          "edge_p99": 1.0576
+        },
+        {
+          "step": 780,
+          "edge_p99": 1.07678
+        },
+        {
+          "step": 960,
+          "edge_p99": 1.08353
+        },
+        {
+          "step": 1140,
+          "edge_p99": 1.08042
+        },
+        {
+          "step": 1320,
+          "edge_p99": 1.06719
+        },
+        {
+          "step": 1500,
+          "edge_p99": 1.06447
+        },
+        {
+          "step": 1680,
+          "edge_p99": 1.06387
+        },
+        {
+          "step": 1800,
+          "edge_p99": 1.06348
+        }
+      ]
+    },
+    "two-layers": {
+      "steps": 4040,
+      "sim_seconds": 8.586,
+      "edge_p99": 1.2417,
+      "edge_max": 2.43558,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.000167,
+        "stretching": 0.408555,
+        "bending": 0.019365,
+        "gravity": 3.974813,
+        "body_contact": 0.002345,
+        "body_friction": 0.000746,
+        "cloth_contact": 0.000447,
+        "cloth_friction": 0.000365
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.09519
+        },
+        {
+          "step": 540,
+          "edge_p99": 1.13235
+        },
+        {
+          "step": 1020,
+          "edge_p99": 1.40213
+        },
+        {
+          "step": 1500,
+          "edge_p99": 1.1332
+        },
+        {
+          "step": 1980,
+          "edge_p99": 1.13143
+        },
+        {
+          "step": 2460,
+          "edge_p99": 1.12432
+        },
+        {
+          "step": 2940,
+          "edge_p99": 1.19548
+        },
+        {
+          "step": 3420,
+          "edge_p99": 1.1783
+        },
+        {
+          "step": 3900,
+          "edge_p99": 1.3397
+        },
+        {
+          "step": 4040,
+          "edge_p99": 1.2417
+        }
+      ]
+    },
+    "basketball": {
+      "steps": 12260,
+      "sim_seconds": 79.856,
+      "edge_p99": 1.12734,
+      "edge_max": 1.75614,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 4.8429,
+      "energy": {
+        "inertia": 0.003373,
+        "stretching": 0.081564,
+        "bending": 0.027189,
+        "gravity": 3.96928,
+        "body_contact": 0.045031,
+        "body_friction": 0.01141,
+        "cloth_contact": 0.011934,
+        "cloth_friction": 0.012476,
+        "stitch": 0.0,
+        "attachment": 0.000173
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.12933
+        },
+        {
+          "step": 1560,
+          "edge_p99": 1.17712
+        },
+        {
+          "step": 3060,
+          "edge_p99": 1.15803
+        },
+        {
+          "step": 4560,
+          "edge_p99": 1.18857
+        },
+        {
+          "step": 6060,
+          "edge_p99": 1.13462
+        },
+        {
+          "step": 7560,
+          "edge_p99": 1.13528
+        },
+        {
+          "step": 9060,
+          "edge_p99": 1.17837
+        },
+        {
+          "step": 10560,
+          "edge_p99": 1.17941
+        },
+        {
+          "step": 12060,
+          "edge_p99": 1.24795
+        },
+        {
+          "step": 12260,
+          "edge_p99": 1.12734
+        }
+      ]
+    },
+    "breakdancing": {
+      "steps": 11240,
+      "sim_seconds": 50.101,
+      "edge_p99": 1.33175,
+      "edge_max": 3.42411,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 6.7392,
+      "energy": {
+        "inertia": 0.012299,
+        "stretching": 0.303781,
+        "bending": 0.026718,
+        "gravity": 3.230443,
+        "body_contact": 0.331431,
+        "body_friction": 0.004907,
+        "cloth_contact": 0.06038,
+        "cloth_friction": 0.010731,
+        "stitch": 0.0,
+        "attachment": 0.014558
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.24692
+        },
+        {
+          "step": 1440,
+          "edge_p99": 1.20605
+        },
+        {
+          "step": 2820,
+          "edge_p99": 1.27551
+        },
+        {
+          "step": 4200,
+          "edge_p99": 1.19708
+        },
+        {
+          "step": 5580,
+          "edge_p99": 1.16597
+        },
+        {
+          "step": 6960,
+          "edge_p99": 1.34358
+        },
+        {
+          "step": 8340,
+          "edge_p99": 1.28351
+        },
+        {
+          "step": 9720,
+          "edge_p99": 1.39109
+        },
+        {
+          "step": 11100,
+          "edge_p99": 1.33625
+        },
+        {
+          "step": 11240,
+          "edge_p99": 1.33175
+        }
+      ]
+    },
+    "jump": {
+      "steps": 2890,
+      "sim_seconds": 4.327,
+      "edge_p99": 1.12618,
+      "edge_max": 1.2508,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 8.6e-05,
+        "stretching": 0.065557,
+        "bending": 0.012476,
+        "gravity": 1.476394,
+        "body_contact": 0.000615,
+        "body_friction": 0.00052,
+        "cloth_contact": 0.000192,
+        "cloth_friction": 0.000178
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.06629
+        },
+        {
+          "step": 390,
+          "edge_p99": 1.09996
+        },
+        {
+          "step": 750,
+          "edge_p99": 1.09819
+        },
+        {
+          "step": 1110,
+          "edge_p99": 1.11547
+        },
+        {
+          "step": 1470,
+          "edge_p99": 1.05292
+        },
+        {
+          "step": 1830,
+          "edge_p99": 1.2903
+        },
+        {
+          "step": 2190,
+          "edge_p99": 1.18064
+        },
+        {
+          "step": 2550,
+          "edge_p99": 1.26663
+        },
+        {
+          "step": 2890,
+          "edge_p99": 1.12618
+        }
+      ]
+    },
+    "ballet": {
+      "steps": 3870,
+      "sim_seconds": 11.223,
+      "edge_p99": 1.14031,
+      "edge_max": 2.68384,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 6e-06,
+        "stretching": 0.150395,
+        "bending": 0.03463,
+        "gravity": 3.157382,
+        "body_contact": 0.003741,
+        "body_friction": 2.7e-05,
+        "cloth_contact": 0.000104,
+        "cloth_friction": 1.4e-05
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.11338
+        },
+        {
+          "step": 540,
+          "edge_p99": 1.11613
+        },
+        {
+          "step": 1020,
+          "edge_p99": 1.40528
+        },
+        {
+          "step": 1500,
+          "edge_p99": 1.17071
+        },
+        {
+          "step": 1980,
+          "edge_p99": 1.25486
+        },
+        {
+          "step": 2460,
+          "edge_p99": 1.16547
+        },
+        {
+          "step": 2940,
+          "edge_p99": 1.13866
+        },
+        {
+          "step": 3420,
+          "edge_p99": 1.15252
+        },
+        {
+          "step": 3870,
+          "edge_p99": 1.14031
+        }
+      ]
+    },
+    "franka": {
+      "steps": 10140,
+      "sim_seconds": 9.438,
+      "edge_p99": 1.03972,
+      "edge_max": 1.25995,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 0.0,
+        "stretching": 0.013785,
+        "bending": 0.028329,
+        "gravity": 0.629889,
+        "body_contact": 0.000294,
+        "body_friction": 0.0,
+        "cloth_contact": 0.0012,
+        "cloth_friction": 0.0
+      },
+      "p99_trajectory": [
+        {
+          "step": 60,
+          "edge_p99": 1.07084
+        },
+        {
+          "step": 1320,
+          "edge_p99": 1.03572
+        },
+        {
+          "step": 2580,
+          "edge_p99": 1.02358
+        },
+        {
+          "step": 3840,
+          "edge_p99": 1.02461
+        },
+        {
+          "step": 5100,
+          "edge_p99": 1.0414
+        },
+        {
+          "step": 6360,
+          "edge_p99": 1.02387
+        },
+        {
+          "step": 7620,
+          "edge_p99": 1.09287
+        },
+        {
+          "step": 8880,
+          "edge_p99": 1.04405
+        },
+        {
+          "step": 10140,
+          "edge_p99": 1.03972
+        }
+      ]
+    },
+    "rumba": {
+      "steps": 1452,
+      "sim_seconds": 3.254,
+      "edge_p99": 1.14225,
+      "edge_max": 1.41864,
+      "bad_edge_fraction": 0.0,
+      "body_max_depth_mm": 0.0,
+      "energy": {
+        "inertia": 5e-06,
+        "stretching": 0.041383,
+        "bending": 0.000105,
+        "gravity": 0.176707,
+        "body_contact": 0.000402,
+        "body_friction": 3.7e-05,
+        "cloth_contact": 5.8e-05,
+        "cloth_friction": 2e-06,
+        "stitch": 0.008147
+      },
+      "p99_trajectory": [
+        {
+          "step": 30,
+          "edge_p99": 1.13565
+        },
+        {
+          "step": 210,
+          "edge_p99": 1.12908
+        },
+        {
+          "step": 390,
+          "edge_p99": 1.1323
+        },
+        {
+          "step": 570,
+          "edge_p99": 1.16926
+        },
+        {
+          "step": 750,
+          "edge_p99": 1.14873
+        },
+        {
+          "step": 930,
+          "edge_p99": 1.15504
+        },
+        {
+          "step": 1110,
+          "edge_p99": 1.19546
+        },
+        {
+          "step": 1290,
+          "edge_p99": 1.15411
+        },
+        {
+          "step": 1452,
+          "edge_p99": 1.14225
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,3 @@
-"""100% Pure-Jittor training loop with Muon & AdamW optimizers (CPU & GPU)."""
-
 from dataclasses import asdict
 import json
 import math
@@ -11,7 +9,7 @@ import numpy as np
 
 from ..config import inference_weights, load_checkpoint, resolve_device, save_checkpoint
 from ..nn.network import LearnedOptimizer
-from ..ops import as_var, to_numpy
+from ..ops import as_var, scalar_var, to_numpy
 from .batch import TrainingBatch
 from .pool import EpisodePool
 
@@ -47,7 +45,6 @@ def _newton_schulz5_batched(x: jt.Var, steps: int = 5, eps: float = 1e-7) -> jt.
 
 
 class MuonOptimizer:
-    """100% Pure-Jittor Muon optimizer matching torch.optim.Muon (CPU & GPU)."""
 
     def __init__(self, params: list[jt.Var], lr: float, weight_decay: float = 0.0,
                  momentum: float = 0.95, nesterov: bool = True, ns_steps: int = 5):
@@ -70,9 +67,10 @@ class MuonOptimizer:
     def step_with_grads(self, grads: list[jt.Var], *, grad_scale: float = 1.0):
         with jt.no_grad():
             m = self.momentum
+            gs_v = scalar_var(float(grad_scale))
             u_list = []
             for i, g in enumerate(grads):
-                gs = g.float32() * float(grad_scale)
+                gs = g.float32() * gs_v
                 buf = m * self.buffers[i] + (1.0 - m) * gs
                 self.buffers[i] = buf
                 u = (1.0 - m) * gs + m * buf if self.nesterov else buf
@@ -91,9 +89,10 @@ class MuonOptimizer:
                     out_orths[idx] = mat.transpose(1, 0) if transposed else mat
 
             new_params = []
-            decay = 1.0 - self.lr * self.weight_decay
+            decay_v = scalar_var(1.0 - self.lr * self.weight_decay)
             for p, orth, rms_scale in zip(self.params, out_orths, self._rms_scales):
-                new_params.append((p * decay - (self.lr * rms_scale) * orth).detach())
+                step_v = scalar_var(self.lr * float(rms_scale))
+                new_params.append((p * decay_v - step_v * orth).detach())
             jt.sync(new_params + self.buffers)
         for p, np_var in zip(self.params, new_params):
             p.update(np_var)
@@ -108,7 +107,6 @@ class MuonOptimizer:
 
 
 class AdamWOptimizer:
-    """100% Pure-Jittor AdamW optimizer with explicit gradient list updates (CPU & GPU)."""
 
     def __init__(self, params: list[jt.Var], lr: float, weight_decay: float = 0.0,
                  betas=(0.9, 0.999), eps: float = 1e-8):
@@ -124,19 +122,21 @@ class AdamWOptimizer:
     def step_with_grads(self, grads: list[jt.Var], *, grad_scale: float = 1.0):
         with jt.no_grad():
             self.step_count += 1
-            inv_bc1 = 1.0 / (1.0 - self.beta1 ** self.step_count)
-            inv_bc2 = 1.0 / (1.0 - self.beta2 ** self.step_count)
-            decay = 1.0 - self.lr * self.weight_decay
+            gs_v = scalar_var(float(grad_scale))
+            inv_bc1_v = scalar_var(1.0 / (1.0 - self.beta1 ** self.step_count))
+            inv_bc2_v = scalar_var(1.0 / (1.0 - self.beta2 ** self.step_count))
+            decay_v = scalar_var(1.0 - self.lr * self.weight_decay)
+            lr_v = scalar_var(self.lr)
             new_params = []
             for i, (p, g) in enumerate(zip(self.params, grads)):
-                gs = g.float32() * float(grad_scale)
+                gs = g.float32() * gs_v
                 mi = self.beta1 * self.m[i] + (1.0 - self.beta1) * gs
                 vi = self.beta2 * self.v[i] + (1.0 - self.beta2) * (gs * gs)
                 self.m[i] = mi
                 self.v[i] = vi
-                m_hat = mi * inv_bc1
-                v_hat = vi * inv_bc2
-                new_params.append((p * decay - self.lr * m_hat / (jt.sqrt(v_hat) + self.eps)).detach())
+                m_hat = mi * inv_bc1_v
+                v_hat = vi * inv_bc2_v
+                new_params.append((p * decay_v - lr_v * m_hat / (jt.sqrt(v_hat) + self.eps)).detach())
             jt.sync(new_params + self.m + self.v)
         for p, np_var in zip(self.params, new_params):
             p.update(np_var)
@@ -180,13 +180,13 @@ def build_optimizers(network, config):
     return optimizers
 
 
-def train(config, output, *, resume=None, steps=None, device=None):
+def train(config, output, *, resume=None, steps=None, device=None, backend=None):
     if config.solver.dat:
         raise ValueError("DAT is only supported for inference")
     if not 1 <= config.train.batch_size <= config.train.pool_size:
         raise ValueError(f"batch_size ({config.train.batch_size}) must lie in [1, pool_size={config.train.pool_size}]")
 
-    resolved = resolve_device(device)
+    resolved = resolve_device(device, backend)
     total_steps = config.train.steps if steps is None else steps
     if type(total_steps) is not int or total_steps < 1:
         raise ValueError("training steps must be a positive integer")
@@ -242,6 +242,7 @@ def train(config, output, *, resume=None, steps=None, device=None):
                 pool.reset(index, step)
 
         if completed and finite:
+            # Average after backward because NormalizeBackward cancels loss scaling; rejected samples contribute zero.
             grad_scale = 1.0 / float(len(selected))
             for opt, idxs in optimizers.values():
                 opt.step_with_grads([grads[i] for i in idxs], grad_scale=grad_scale)
