@@ -99,7 +99,7 @@ def load_config(path: str | Path) -> Config:
     return Config(**{name: cls(**(raw.get(name) or {})) for name, cls in sections.items()})
 
 
-SUPPORTED_DEVICES = ("auto", "cuda", "gpu", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu")
+SUPPORTED_DEVICES = ("auto", "cuda", "gpu", "musa", "mthreads", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu")
 
 
 def _set_flag(name: str, value: int):
@@ -112,13 +112,15 @@ def _has_backend(attr_has: str, flag_name: str) -> bool:
         return True
     if flag_name == "use_acl" and hasattr(jt.flags, "use_acl"):
         return bool(os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_OPP_PATH") or Path("/usr/local/Ascend").exists())
+    if flag_name == "use_musa" and hasattr(jt.flags, "use_musa"):
+        return bool(os.environ.get("MUSA_HOME") or Path("/usr/local/musa").exists())
     return False
 
 
 def resolve_device(device: str | None = None) -> str:
-    """Configure Jittor execution backend ('auto', 'cuda', 'acl'/'npu'/'ascend', 'rocm'/'hip', 'mps', 'cpu')."""
+    """Configure Jittor execution backend ('auto', 'cuda', 'musa', 'acl', 'rocm', 'mps', 'cpu')."""
     choice = (device or os.environ.get("NEDO_DEVICE") or "auto").strip().lower()
-    for fl in ("use_cuda", "use_acl", "use_rocm", "use_mps"):
+    for fl in ("use_cuda", "use_musa", "use_acl", "use_rocm", "use_mps"):
         _set_flag(fl, 0)
 
     if choice == "cpu":
@@ -128,6 +130,18 @@ def resolve_device(device: str | None = None) -> str:
             raise RuntimeError("CUDA/GPU requested, but Jittor has no CUDA backend available.")
         _set_flag("use_cuda", 1)
         return "cuda"
+    if choice in ("musa", "mthreads"):
+        if hasattr(jt.flags, "use_musa"):
+            _set_flag("use_musa", 1)
+            return "musa"
+        if getattr(jt, "has_cuda", False) or Path("/usr/local/musa").exists():
+            # CUDA-on-MUSA builds (e.g. IGLICT/Jittor_MUSA) often reuse jt.flags.use_cuda=1.
+            _set_flag("use_cuda", 1)
+            return "musa"
+        raise RuntimeError(
+            "Moore Threads MUSA ('musa') requested, but neither 'jt.flags.use_musa' nor a MUSA runtime "
+            "(/usr/local/musa) was detected. Install IGLICT/Jittor_MUSA inside a MUSA container."
+        )
     if choice in ("acl", "npu", "ascend"):
         if not hasattr(jt.flags, "use_acl"):
             raise RuntimeError(
@@ -151,9 +165,12 @@ def resolve_device(device: str | None = None) -> str:
         _set_flag("use_mps", 1)
         return "mps"
     if choice == "auto":
+        if _has_backend("has_musa", "use_musa"):
+            _set_flag("use_musa", 1)
+            return "musa"
         if getattr(jt, "has_cuda", False):
             _set_flag("use_cuda", 1)
-            return "cuda"
+            return "musa" if Path("/usr/local/musa").exists() else "cuda"
         if _has_backend("has_acl", "use_acl"):
             _set_flag("use_acl", 1)
             return "acl"

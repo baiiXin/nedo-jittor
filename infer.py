@@ -333,8 +333,8 @@ def main():
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", type=str, default=None,
-                        choices=("auto", "cuda", "gpu", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"),
-                        help="Execution backend (default: auto, supports CUDA / Ascend ACL / ROCm / MPS / CPU)")
+                        choices=("auto", "cuda", "gpu", "musa", "mthreads", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"),
+                        help="Execution backend (default: auto, supports CUDA / MUSA / Ascend ACL / ROCm / MPS / CPU)")
     parser.add_argument("--steps", type=int, default=None, help="Optional step cap for quick smoke tests")
     args = parser.parse_args()
     run_rollout(args.config, args.weights, args.output, device=args.device, max_steps=args.steps)

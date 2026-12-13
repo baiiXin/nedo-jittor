@@ -58,9 +58,11 @@ def _collect_hw_info(resolved_device: str) -> dict:
         "resolved_device": resolved_device,
         "has_cuda": bool(getattr(jt, "has_cuda", False)),
         "use_cuda": int(getattr(jt.flags, "use_cuda", 0)),
+        "use_musa": int(getattr(jt.flags, "use_musa", 0)) if hasattr(jt.flags, "use_musa") else None,
         "use_acl": int(getattr(jt.flags, "use_acl", 0)) if hasattr(jt.flags, "use_acl") else None,
         "use_rocm": int(getattr(jt.flags, "use_rocm", 0)) if hasattr(jt.flags, "use_rocm") else None,
         "nvidia_smi": _probe_cmd(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]),
+        "mthreads_gmi": _probe_cmd(["mthreads-gmi", "-L"]),
         "npu_smi": _probe_cmd(["npu-smi", "info", "-l"]),
         "rocm_smi": _probe_cmd(["rocm-smi", "--showproductname"]),
     }
@@ -348,7 +350,7 @@ def _bench_train_step(steps: int = 6) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=str, default="auto",
-                        choices=("auto", "cuda", "gpu", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"))
+                        choices=("auto", "cuda", "gpu", "musa", "mthreads", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"))
     parser.add_argument("--weights", type=Path, default=Path(__file__).with_name("checkpoints") / "2026-12-05.pt")
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON report path")
     args = parser.parse_args()
