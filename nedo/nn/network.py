@@ -1,5 +1,3 @@
-"""100% Pure-Jittor graph neural optimizer (CPU & GPU, zero Triton/custom CUDA)."""
-
 from dataclasses import dataclass
 import math
 
@@ -7,7 +5,8 @@ import jittor as jt
 from jittor import nn
 import numpy as np
 
-from ..ops import _on_acl, as_var, to_numpy
+from ..backend import is_acl, use_optimized
+from ..ops import as_var, segment_reduce_1d, to_numpy
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
@@ -52,36 +51,17 @@ def node_features(
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
-def _segment_reduce(
-    values: jt.Var, op: str, node_ids: jt.Var, num_segments: int, lengths: jt.Var | None = None,
-) -> jt.Var:
-    if _on_acl():
-        if op == "add":
-            return jt.scatter(
-                jt.zeros((num_segments,), dtype=values.dtype), 0, node_ids.int32(), values, reduce="add",
-            )
-        if op == "maximum" and lengths is not None:
-            sizes = [int(s) for s in to_numpy(lengths)]
-            parts = []
-            off = 0
-            for s in sizes:
-                parts.append(values[off:off + s].reshape(1, -1).max().reshape(1))
-                off += s
-            return jt.concat(parts, dim=0)
-    return values.reindex_reduce(op, [num_segments], ["@e0(i0)"], extras=[node_ids])
-
-
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
     mask = pinned.reshape(-1, 1)
     raw_gradient = jt.where(mask, jt.zeros_like(gradient), gradient.detach())
     tiny = _tiny_for(raw_gradient)
     num_segments = int(lengths.shape[0])
-    peak = _segment_reduce(raw_gradient.abs().max(dim=-1), "maximum", node_ids, num_segments, lengths)
+    peak = segment_reduce_1d(raw_gradient.abs().max(dim=-1), "maximum", node_ids, num_segments, lengths)
     peak_safe = jt.where(peak > 0, peak, jt.ones_like(peak))
     scaled = raw_gradient / peak_safe[node_ids].unsqueeze(-1)
-    free_count = _segment_reduce((1.0 - pinned.cast(raw_gradient.dtype)), "add", node_ids, num_segments, lengths)
+    free_count = segment_reduce_1d((1.0 - pinned.cast(raw_gradient.dtype)), "add", node_ids, num_segments, lengths)
     count = jt.maximum(free_count * 3.0, 1.0)
-    mean_square = _segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, num_segments, lengths) / count
+    mean_square = segment_reduce_1d((scaled * scaled).sum(dim=-1), "add", node_ids, num_segments, lengths) / count
     gradient_rms = jt.maximum(peak * jt.sqrt(jt.maximum(mean_square, tiny)), tiny)[node_ids].unsqueeze(-1)
     update_scale = jt.maximum(jt.exp(history.log_scale), tiny).squeeze(1)[node_ids]
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
@@ -109,8 +89,6 @@ def _build_gather_table_np(
 
 
 class _GatherNeighborMean(jt.Function):
-    """NPU-native forward & backward neighbor mean via padded gather + sum (zero reindex_reduce)."""
-
     def execute(
         self, flat: jt.Var, gather_table: jt.Var, inv_degree: jt.Var, transpose_table: jt.Var,
     ) -> jt.Var:
@@ -148,17 +126,17 @@ class MeshGraph:
         counts = np.bincount(destinations, minlength=vertices).astype(np.int64)
         row_ptr_np = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
         inv_deg_np = (1.0 / np.maximum(counts, 1)).astype(np.float32)[:, None]
-        g_table_np = _build_gather_table_np(sources, destinations, int(vertices))
-        if g_table_np is not None:
-            g_table = as_var(g_table_np, jt.int32)
-            if symmetric:
-                t_table = g_table
-            else:
-                t_table_np = _build_gather_table_np(destinations, sources, int(vertices))
-                t_table = as_var(t_table_np, jt.int32) if t_table_np is not None else None
-        else:
-            g_table = None
-            t_table = None
+        g_table = None
+        t_table = None
+        if use_optimized() or is_acl():
+            g_table_np = _build_gather_table_np(sources, destinations, int(vertices))
+            if g_table_np is not None:
+                g_table = as_var(g_table_np, jt.int32)
+                if symmetric:
+                    t_table = g_table
+                else:
+                    t_table_np = _build_gather_table_np(destinations, sources, int(vertices))
+                    t_table = as_var(t_table_np, jt.int32) if t_table_np is not None else None
         return cls(
             neighbors=as_var(neighbors_np, jt.int32),
             row_ptr=as_var(row_ptr_np, jt.int64),
@@ -191,7 +169,7 @@ class MeshGraph:
         v_count = self.vertices
         if int(self.neighbors.numel()) == 0:
             return jt.zeros_like(values)
-        if self.gather_table is not None and self.transpose_table is not None:
+        if (use_optimized() or is_acl()) and self.gather_table is not None and self.transpose_table is not None:
             mean = _GatherNeighborMean.apply(flat, self.gather_table, inv_degree, self.transpose_table)
             return mean.cast(values.dtype).reshape(values.shape)
         gathered = flat[self.neighbors]
@@ -224,10 +202,10 @@ class NormalizePackedBackward(jt.Function):
     def grad(self, gradient: jt.Var):
         node_ids = self.node_ids
         n_seg = self.num_segments
-        peak = _segment_reduce(gradient.abs().max(dim=-1), "maximum", node_ids, n_seg, self.lengths)
+        peak = segment_reduce_1d(gradient.abs().max(dim=-1), "maximum", node_ids, n_seg, self.lengths)
         peak_safe = jt.where(peak > 0, peak, jt.ones_like(peak))
         scaled = gradient / peak_safe[node_ids].unsqueeze(-1)
-        norm = jt.sqrt(_segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, n_seg, self.lengths))
+        norm = jt.sqrt(segment_reduce_1d((scaled * scaled).sum(dim=-1), "add", node_ids, n_seg, self.lengths))
         norm_safe = jt.where(norm > 0, norm, jt.ones_like(norm))
         return scaled / norm_safe[node_ids].unsqueeze(-1), None, None
 
@@ -289,7 +267,7 @@ class LearnedOptimizer(nn.Module):
         hidden, direction = self.encode(features, graph)
         direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
         num_segments = int(lengths.shape[0])
-        if _on_acl():
+        if is_acl():
             idx_h = node_ids.int32().unsqueeze(1).broadcast((int(hidden.shape[0]), int(hidden.shape[1])))
             pooled = jt.scatter(
                 jt.zeros((num_segments, int(hidden.shape[1])), dtype=hidden.dtype),

@@ -1,5 +1,3 @@
-"""100% Pure-Jittor SMPL kinematics and garment skinning (CPU & GPU)."""
-
 from functools import lru_cache
 from pathlib import Path
 import pickle

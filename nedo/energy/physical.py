@@ -1,8 +1,7 @@
-"""100% Pure-Jittor physical incremental potential and analytical gradients (CPU & GPU)."""
-
 import jittor as jt
 import numpy as np
 
+from ..backend import use_optimized
 from ..collision.body import triangle_closest_point
 from ..collision.separators import _closest_edge_edge_st, separation_eps
 from ..config import SolverConfig
@@ -48,13 +47,13 @@ def scalar_terms(terms: dict) -> dict[str, float]:
 
 
 def _stretching_coefficients(material):
+    # Derivative d(density)/d(det) evaluated at det = 1e-20 (J = 1e-10) for C^1 extension.
     bulk = material.tri_ka + material.tri_ke
     slope = (bulk * (1e-10 - 1.0) - material.tri_ke) / 2e-10
     return float(bulk), float(slope)
 
 
 class EnergyTerms(jt.Function):
-    """Attach analytical per-term gradients (8, N, 3) to per-term scalar energies."""
 
     def execute(self, candidate: jt.Var, values: jt.Var, gradients: jt.Var, node_ids: jt.Var | None):
         self.gradients = gradients
@@ -75,7 +74,6 @@ class EnergyTerms(jt.Function):
 
 
 class _TotalEnergyGrad(jt.Function):
-    """Attach analytical summed gradient (N, 3) to scalar total energy."""
 
     def execute(self, candidate: jt.Var, total: jt.Var, gradient: jt.Var):
         self.gradient = gradient
@@ -280,14 +278,48 @@ def _cloth_contact_terms(
     epsilon = float(epsilon)
     edge_eps = float(edge_eps)
 
+    opt = use_optimized()
+    grad_id_parts = []
+    c_force_parts = []
+    f_force_parts = []
+    delta_x = (x - current) if opt else None
+
     def _accumulate_pairs(ids_list, w_list, sep):
         nonlocal vc, vf, gc, gf
         dist = vec_norm(sep)
-        # Preserve non-finite distances so training stability check detects NaN/Inf (zero host sync)
         finite = safe_isfinite(dist)
         in_range = bool_and(finite, dist < radius)
         if need_value:
             vc = vc + jt.where(bool_not(finite), dist, 0.0).sum()
+        if opt:
+            act = bool_and(in_range, dist > 0.0)
+            sep_s = jt.where(act.unsqueeze(-1), sep, jt.zeros_like(sep))
+            dist_s = jt.where(act, dist, radius)
+            val_a, load_raw = contact_potential(dist_s, radius, stiffness)
+            norm_a = jt.where(act.unsqueeze(-1), sep_s / jt.maximum(dist_s.unsqueeze(-1), 1.0e-30), jt.zeros_like(sep_s))
+            load_a = jt.where(act, load_raw, jt.zeros_like(load_raw))
+            rel = (
+                w_list[0].unsqueeze(-1) * delta_x[ids_list[0]]
+                + w_list[1].unsqueeze(-1) * delta_x[ids_list[1]]
+                + w_list[2].unsqueeze(-1) * delta_x[ids_list[2]]
+                + w_list[3].unsqueeze(-1) * delta_x[ids_list[3]]
+            )
+            work_a, slip_g_a = friction_work(rel, norm_a, friction * load_a, epsilon)
+            if need_value:
+                vc = vc + jt.where(in_range, val_a, 0.0).sum()
+                vf = vf + jt.where(act, work_a, 0.0).sum()
+            if need_grad:
+                c_force = -load_a.unsqueeze(-1) * norm_a
+                all_ids = jt.concat(ids_list, dim=0)
+                all_w = jt.concat(w_list, dim=0).unsqueeze(-1)
+                grad_id_parts.append(all_ids)
+                if split_grads:
+                    c_force_parts.append(all_w * jt.concat((c_force, c_force, c_force, c_force), dim=0))
+                    f_force_parts.append(all_w * jt.concat((slip_g_a, slip_g_a, slip_g_a, slip_g_a), dim=0))
+                else:
+                    tot = c_force + slip_g_a
+                    c_force_parts.append(all_w * jt.concat((tot, tot, tot, tot), dim=0))
+            return
         a_idx = jt.where(in_range)[0]
         if int(a_idx.numel()) == 0:
             return
@@ -324,12 +356,10 @@ def _cloth_contact_terms(
     if n_vt == 0 and n_ee == 0:
         return vc, vf, gc, gf
 
-    # Conservative scalar AABB cutoff (strictly >= per-pair cutoff; avoids O(N_pairs) abs/max)
     max_coord = jt.maximum(1.0, jt.abs(x).max())
     cutoff = radius + 40.0 * separation_eps(max_coord)
     cutoff_sq = cutoff * cutoff
 
-    # VT pairs: compute per-face AABBs once on F faces instead of N_vt pairs
     if n_vt > 0:
         v_ids = cloth_pairs.vertex_ids
         f_ids = cloth_pairs.face_ids
@@ -337,12 +367,13 @@ def _cloth_contact_terms(
         fa_p, fb_p, fc_p = x[f0], x[f1], x[f2]
         f_lo = jt.minimum(fa_p, jt.minimum(fb_p, fc_p))
         f_hi = jt.maximum(fa_p, jt.maximum(fb_p, fc_p))
-        vp = x[v_ids]
+        px, py, pz = x[:, 0], x[:, 1], x[:, 2]
+        vpx, vpy, vpz = px[v_ids], py[v_ids], pz[v_ids]
         f_lo_x, f_lo_y, f_lo_z = f_lo[:, 0], f_lo[:, 1], f_lo[:, 2]
         f_hi_x, f_hi_y, f_hi_z = f_hi[:, 0], f_hi[:, 1], f_hi[:, 2]
-        dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_ids] - vp[:, 0], vp[:, 0] - f_hi_x[f_ids]))
-        dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_ids] - vp[:, 1], vp[:, 1] - f_hi_y[f_ids]))
-        dz = jt.maximum(0.0, jt.maximum(f_lo_z[f_ids] - vp[:, 2], vp[:, 2] - f_hi_z[f_ids]))
+        dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_ids] - vpx, vpx - f_hi_x[f_ids]))
+        dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_ids] - vpy, vpy - f_hi_y[f_ids]))
+        dz = jt.maximum(0.0, jt.maximum(f_lo_z[f_ids] - vpz, vpz - f_hi_z[f_ids]))
         gap_d2 = dx * dx + dy * dy + dz * dz
         ok = bool_or(gap_d2 <= cutoff_sq, bool_not(safe_isfinite(gap_d2)))
         keep = jt.where(ok)[0]
@@ -350,13 +381,12 @@ def _cloth_contact_terms(
             i0 = v_ids[keep]
             fk = f_ids[keep]
             i1, i2, i3 = f0[fk], f1[fk], f2[fk]
-            p, a, b, c = vp[keep], fa_p[fk], fb_p[fk], fc_p[fk]
+            p, a, b, c = x[i0], fa_p[fk], fb_p[fk], fc_p[fk]
             closest, bary = triangle_closest_point(a, b, c, p)
             sep = p - closest
             ones = jt.ones((int(keep.numel()),), dtype=jt.float32)
             _accumulate_pairs([i0, i1, i2, i3], [ones, -bary[:, 0], -bary[:, 1], -bary[:, 2]], sep)
 
-    # EE pairs: compute per-edge AABBs once on E edges instead of N_ee pairs
     if n_ee > 0:
         ea = cloth_pairs.edge_a
         eb = cloth_pairs.edge_b
@@ -381,11 +411,19 @@ def _cloth_contact_terms(
             sep = (a + s.unsqueeze(-1) * (b - a)) - (c + t.unsqueeze(-1) * (d - c))
             _accumulate_pairs([i0, i1, i2, i3], [1.0 - s, s, t - 1.0, -t], sep)
 
+    if opt and need_grad and grad_id_parts:
+        g_ids = grad_id_parts[0] if len(grad_id_parts) == 1 else jt.concat(grad_id_parts, dim=0)
+        g_cf = c_force_parts[0] if len(c_force_parts) == 1 else jt.concat(c_force_parts, dim=0)
+        gc = scatter_add_vec3(g_ids, g_cf, n_verts)
+        if split_grads:
+            g_ff = f_force_parts[0] if len(f_force_parts) == 1 else jt.concat(f_force_parts, dim=0)
+            gf = scatter_add_vec3(g_ids, g_ff, n_verts)
+
     return vc, vf, gc, gf
 
 
 class Energy:
-    """100% Pure-Jittor physical incremental potential and analytical gradients."""
+    """Physical incremental potential and analytical gradients."""
 
     def __init__(self, model, solver_config: SolverConfig | None = None):
         self.model = model
@@ -440,7 +478,6 @@ class Energy:
         self, candidate: jt.Var, inertial: jt.Var, current: jt.Var, body_contact=None,
         *, cloth_pairs, cloth_stiffness=None, body_stiffness=None,
     ):
-        """Return differentiable scalar total energy and its analytical gradient (N, 3)."""
         config, material, body_k, cloth_k, cloth_fric, epsilon, bulk, slope = self._params(
             body_stiffness, cloth_stiffness,
         )
@@ -536,7 +573,7 @@ class Energy:
             gradients = jt.stack((g_in, g_st, g_be, g_gr, g_bc, g_bf, g_cc, g_cf), dim=0)
             values = EnergyTerms.apply(candidate, values, gradients, None)
             return values.sum(), {name: values[i] for i, name in enumerate(TERM_NAMES)}
-        arr = to_numpy(values)
+        arr = to_numpy(values).ravel()
         return float(arr.sum()), {name: float(arr[i]) for i, name in enumerate(TERM_NAMES)}
 
     def gradient(

@@ -1,11 +1,12 @@
-"""Train nedo with gradients of the physical objective (100% Pure Jittor, CPU & GPU)."""
-
+"""Train nedo with gradients of the physical objective."""
 import argparse
 import os
 from pathlib import Path
+import traceback
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 
+from nedo.backend import SUPPORTED_BACKENDS, SUPPORTED_DEVICES, finalize_process
 from nedo.train import load_train_config, train
 
 
@@ -15,16 +16,18 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("outputs/train"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--steps", type=int, help="Override total training steps")
-    parser.add_argument("--device", type=str, default=None,
-                        choices=("auto", "cuda", "gpu", "musa", "mthreads", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"),
-                        help="Execution backend (default: auto, supports CUDA / MUSA / Ascend ACL / ROCm / MPS / CPU)")
+    parser.add_argument("--device", type=str, default=None, choices=SUPPORTED_DEVICES)
+    parser.add_argument("--backend", type=str, default=None, choices=SUPPORTED_BACKENDS)
     args = parser.parse_args()
-    train(load_train_config(args.config), args.output, resume=args.resume, steps=args.steps, device=args.device)
-    if args.device in ("musa", "mthreads"):
-        import sys
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+    try:
+        train(
+            load_train_config(args.config), args.output,
+            resume=args.resume, steps=args.steps, device=args.device, backend=args.backend,
+        )
+    except Exception:
+        traceback.print_exc()
+        finalize_process(1)
+    finalize_process(0)
 
 
 if __name__ == "__main__":

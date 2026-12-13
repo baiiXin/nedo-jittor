@@ -1,15 +1,15 @@
-"""100% Pure-Jittor contact potential, Coulomb friction work, and cloth-body cross contact."""
-
 import jittor as jt
 
 from ..collision.body import triangle_closest_point
 from ..collision.separators import _closest_edge_edge_st
-from ..ops import bool_and, scatter_add_vec3, vec_dot, vec_norm, vec_norm_sq
+from ..ops import bool_and, scalar_var, scatter_add_vec3, vec_dot, vec_norm, vec_norm_sq
 
 
 def contact_potential(distance: jt.Var, radius: float, stiffness: float):
-    penetration = jt.maximum(float(radius) - distance, 0.0)
-    load = float(stiffness) * (penetration / float(radius)) * penetration
+    r_v = scalar_var(float(radius))
+    k_v = scalar_var(float(stiffness))
+    penetration = jt.maximum(r_v - distance, 0.0)
+    load = k_v * (penetration / r_v) * penetration
     return load * penetration / 3.0, load
 
 
@@ -101,7 +101,6 @@ def cross_contact(
         else:
             total_val = total_val + (val_a + work_a).sum()
 
-    # Cross VT pairs
     if n_vt > 0:
         v_ids = pairs.vertex_ids
         f_ids = pairs.face_ids
@@ -121,7 +120,6 @@ def cross_contact(
             ones = jt.ones((int(keep.numel()),), dtype=jt.float32)
             _accumulate([i0, i1, i2, i3], [ones, -bary[:, 0], -bary[:, 1], -bary[:, 2]], sep)
 
-    # Cross EE pairs
     if n_ee > 0:
         ea = pairs.edge_a
         eb = pairs.edge_b

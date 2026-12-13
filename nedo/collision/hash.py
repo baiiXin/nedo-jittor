@@ -1,19 +1,18 @@
-"""100% Pure-Jittor spatial-hash contact detection (CPU & GPU, zero Triton/Warp/CUDA)."""
-
 from dataclasses import replace
 
 import jittor as jt
 import numpy as np
 
 from ..config import SolverConfig
+from ..backend import is_acl, use_optimized
 from ..ops import (
-    _on_acl,
     as_var,
     bool_and,
     bool_not,
     expand_slots,
     safe_max,
     safe_searchsorted,
+    scalar_var,
     scatter_count_1d,
     to_numpy,
     vec_cross,
@@ -118,7 +117,6 @@ def _build_grid(
     *,
     extra_half_extent: float | None = None,
 ):
-    """Build 64^3 spatial hash grid over triangle (K=3) or edge (K=2) primitives."""
     n = int(primitives.shape[0])
     pts = positions[primitives]  # (N, K, 3)
     p_lo = pts.min(dim=1)  # (N, 3)
@@ -129,7 +127,7 @@ def _build_grid(
         bound = extent * 0.5 + float(extra_half_extent)
     else:
         bound = extent if pair_margin else extent * 0.5
-    cell = (float(radius) + bound) * 1.001 + 1.0e-6
+    cell = scalar_var((float(radius) + bound) * 1.001 + 1.0e-6)
 
     kx = jt.floor(centers[:, 0] / cell).int32() & 63
     ky = jt.floor(centers[:, 1] / cell).int32() & 63
@@ -175,7 +173,6 @@ def _cap_per_row(src: jt.Var, dst: jt.Var, rows: int, limit: int | None):
 
 
 def _iter_slot_batches(nz_counts_np: np.ndarray, budget: int):
-    """Yield (s0, s1, total) slices of non-empty slots with sum(counts) <= budget (always < 2^31)."""
     n = len(nz_counts_np)
     if n == 0:
         return
@@ -249,10 +246,9 @@ def _query_vt(
     src_parts = []
     dst_parts = []
 
-    on_acl = _on_acl()
+    on_acl = is_acl()
     if on_acl:
         # Materialize lazy slot arrays before any SliceV2 batching (avoids Jittor ACL
-        # pool-reuse aliasing when slicing unevaluated expressions on multi-batch queries).
         jt.sync([nz_starts, nz_counts, nz_rows])
         nz_counts_np = to_numpy(nz_counts)
         total_all = int(nz_counts_np.sum(dtype=np.int64))
@@ -284,7 +280,6 @@ def _query_vt(
         f_id = order[b_starts[slot] + local]
         v_id = b_rows[slot]
 
-        # Stage 1: Fused 1D AABB cull + shared-vertex + skip_body_body
         if query_verts is not None:
             v_global = query_verts[v_id]
         else:
@@ -305,7 +300,6 @@ def _query_vt(
         v_k = v_global[keep1]
         f_k = f_id[keep1]
 
-        # Stage 2: Exact vertex-triangle distance
         d2 = _triangle_distance_sq(positions[v_k], f_pts[f_k, 0], f_pts[f_k, 1], f_pts[f_k, 2])
         keep2 = jt.where(d2 < r_sq)[0]
         if int(keep2.numel()) == 0:
@@ -357,8 +351,9 @@ def _query_ee(
     qx = jt.floor(q_centers[:, 0] / cell).int32()
     qy = jt.floor(q_centers[:, 1] / cell).int32()
     qz = jt.floor(q_centers[:, 2] / cell).int32()
-    n_off = 14 if self_query else 27
-    offsets = _get_offsets(half_space=self_query)
+    half = bool(self_query and use_optimized())
+    n_off = 14 if half else 27
+    offsets = _get_offsets(half_space=half)
     nx = (qx.unsqueeze(1) + offsets[:, 0].unsqueeze(0)) & 63
     ny = (qy.unsqueeze(1) + offsets[:, 1].unsqueeze(0)) & 63
     nz = (qz.unsqueeze(1) + offsets[:, 2].unsqueeze(0)) & 63
@@ -374,7 +369,7 @@ def _query_ee(
     nz_starts = c_starts[nz_slots]
     nz_counts = c_counts[nz_slots]
     nz_rows = (nz_slots_i32 // n_off).int32()
-    nz_same_cell = ((nz_slots_i32 - nz_rows * n_off) == 0) if self_query else None
+    nz_same_cell = ((nz_slots_i32 - nz_rows * n_off) == 0) if half else None
 
     r_sq = float(radius) * float(radius)
     budget = 16_000_000 if jt.flags.use_cuda else 500_000
@@ -387,10 +382,9 @@ def _query_ee(
     src_parts = []
     dst_parts = []
 
-    on_acl = _on_acl()
+    on_acl = is_acl()
     if on_acl:
         # Materialize lazy slot arrays before any SliceV2 batching (avoids Jittor ACL
-        # pool-reuse aliasing when slicing unevaluated expressions on multi-batch queries).
         sync_list = [nz_starts, nz_counts, nz_rows]
         if nz_same_cell is not None:
             sync_list.append(nz_same_cell)
@@ -422,21 +416,17 @@ def _query_ee(
             b_rows = nz_rows[s0:s1]
             b_counts = nz_counts[s0:s1]
             cum = None if on_acl else jt.cumsum(b_counts, dim=0)
-            b_same = nz_same_cell[s0:s1] if self_query else None
+            b_same = nz_same_cell[s0:s1] if half else None
         slot, local = expand_slots(b_counts, cum, batch_total)
         eb = order[b_starts[slot] + local]
         ea = b_rows[slot]
 
-        # Stage 1: Fused 1D AABB cull + canonical ordering (self_query) + shared-vertex + skip_body_body
         dx = jt.maximum(0.0, jt.maximum(d_lo_x[eb] - s_hi_x[ea], s_lo_x[ea] - d_hi_x[eb]))
         dy = jt.maximum(0.0, jt.maximum(d_lo_y[eb] - s_hi_y[ea], s_lo_y[ea] - d_hi_y[eb]))
         dz = jt.maximum(0.0, jt.maximum(d_lo_z[eb] - s_hi_z[ea], s_lo_z[ea] - d_hi_z[eb]))
         mask = (dx * dx + dy * dy + dz * dz) < r_sq
         if self_query:
-            same_c = b_same[slot]
-            # Same-cell offset (0,0,0) visits both (ea,eb) & (eb,ea) -> keep ea < eb.
-            # Positive half-space offsets visit each adjacent cell pair once -> canonicalize (min, max).
-            keep_ord = bool_not(bool_and(same_c, ea >= eb))
+            keep_ord = bool_not(bool_and(b_same[slot], ea >= eb)) if half else (ea < eb)
             mask = bool_and(
                 mask, keep_ord,
                 se0[ea] != de0[eb], se0[ea] != de1[eb],
@@ -451,14 +441,13 @@ def _query_ee(
         ea_k = ea[keep1]
         eb_k = eb[keep1]
 
-        # Stage 2: Exact segment-segment distance
         d2 = _segment_distance_sq(s_pts[ea_k, 0], s_pts[ea_k, 1], d_pts[eb_k, 0], d_pts[eb_k, 1], float(epsilon))
         keep2 = jt.where(d2 < r_sq)[0]
         if int(keep2.numel()) == 0:
             continue
         ea_out = ea_k[keep2]
         eb_out = eb_k[keep2]
-        if self_query:
+        if half:
             c_min = jt.minimum(ea_out, eb_out)
             c_max = jt.maximum(ea_out, eb_out)
             ea_out, eb_out = c_min, c_max
@@ -474,7 +463,6 @@ def _query_ee(
 
 
 def query_bipartite(positions, src_count, src_edges, dst_faces, dst_edges, radius, epsilon):
-    """Query cloth vertices/edges against a separate primitive set (e.g. large static colliders)."""
     vt_v, vt_f, _ = _query_vt(
         positions, dst_faces.int32(), int(src_count), float(radius),
         filter_keys=None, limit=None, skip_body_body_nv=0, check_shared_vertex=False,
@@ -500,11 +488,6 @@ def query_cross_cloth_body(
     epsilon: float,
     small_thresh: float,
 ):
-    """Exact cloth-vs-body contact query with cloth-AABB culling and small/large primitive splitting.
-
-    Avoids expanding body-body pairs and prevents large body primitives from inflating the
-    cloth-cloth spatial hash cell size.
-    """
     empty = jt.empty((0,), dtype=jt.int32)
     r = float(radius)
     cloth_pos = positions[:nv]
@@ -524,7 +507,6 @@ def query_cross_cloth_body(
             return empty
         return parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
 
-    # 1. Body surface vertices overlapping cloth AABB vs cloth faces
     bsv_np = to_numpy(body_surface_verts).astype(np.int32, copy=False)
     if len(bsv_np) > 0:
         bv_pts = pos_np[bsv_np]
@@ -541,7 +523,6 @@ def query_cross_cloth_body(
                 vt_v_parts.append(v_hit)
                 vt_f_parts.append(f_hit)
 
-    # 2. Cloth vertices vs body faces overlapping cloth AABB (split small vs large)
     bf_np = to_numpy(body_faces).astype(np.int32, copy=False)
     if len(bf_np) > 0:
         bf_pts = pos_np[bf_np]
@@ -565,7 +546,6 @@ def query_cross_cloth_body(
                     vt_v_parts.append(v_hit)
                     vt_f_parts.append(sub_map[f_hit])
 
-    # 3. Cloth edges vs body edges overlapping cloth AABB (split small vs large)
     be_np = to_numpy(body_edges).astype(np.int32, copy=False)
     if len(be_np) > 0:
         be_pts = pos_np[be_np]
@@ -593,7 +573,7 @@ def query_cross_cloth_body(
 
 
 class Detector:
-    """Pure-Jittor spatial-hash contact detector (CPU & GPU)."""
+    """Spatial-hash vertex-triangle and edge-edge contact detector."""
 
     def __init__(self, model, config: SolverConfig | None = None, *, skip_body_body_nv: int = 0):
         self.model = model
@@ -628,7 +608,7 @@ class Detector:
 
 
 class SurfaceDetector(Detector):
-    """Run contact queries only on boundary vertices of a tetrahedral mesh."""
+    """Boundary-surface contact detector for tetrahedral meshes."""
 
     def __init__(self, model, config: SolverConfig | None = None):
         faces_np = to_numpy(model.faces).astype(np.int64)

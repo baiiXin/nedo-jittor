@@ -1,5 +1,3 @@
-"""100% Pure-Jittor time-stepper optimizing the incremental potential (CPU & GPU)."""
-
 from dataclasses import dataclass
 import math
 
@@ -10,6 +8,7 @@ from ..collision import BodyContactQuery, DAT, Detector, SurfaceDetector
 from ..config import SolverConfig
 from ..energy import Energy, StitchEnergy, TetEnergy, scalar_terms
 from ..nn.network import MeshGraph
+from ..backend import is_acl, use_optimized
 from ..ops import as_var, to_numpy
 from ..state import ContactPairs, ContactSnapshot, Control, History, State
 
@@ -64,6 +63,7 @@ class Solver:
 
         if self.config.dat:
             self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
+            # Cap learned log_scale to DAT's single-step displacement radius to prevent runaway scale feedback.
             self.max_log_scale = math.log(0.5 * self.dat.gamma * self.dat.query_radius)
         else:
             self.dat = None
@@ -159,13 +159,20 @@ class Solver:
             if state.history is None:
                 state.history = self.network.initial_history(state.positions.reshape(1, *state.positions.shape))
 
+    def _active_cloth_pairs(self, snapshot: ContactSnapshot, positions: jt.Var) -> ContactPairs:
+        if self.dat is None:
+            return snapshot.contacts
+        return self.dat.active_pairs(
+            snapshot, positions, extra_cutoff=float(self.model.config.cloth_contact_radius),
+        )
+
     def network_inputs(self, state: State, candidate: jt.Var, *, body_stiffness=None, cloth_stiffness=None):
         gradient = self.energy.gradient(
             candidate,
             state.inertial,
             state.positions,
             state.body_contact,
-            cloth_pairs=state.collision_snapshot.contacts,
+            cloth_pairs=self._active_cloth_pairs(state.collision_snapshot, candidate),
             cloth_stiffness=cloth_stiffness,
             body_stiffness=body_stiffness,
         )
@@ -193,7 +200,7 @@ class Solver:
                 state.inertial,
                 state.positions,
                 state.body_contact,
-                cloth_pairs=state.collision_snapshot.contacts,
+                cloth_pairs=self._active_cloth_pairs(state.collision_snapshot, proposal),
                 cloth_stiffness=cloth_stiffness,
                 body_stiffness=body_stiffness,
             )
@@ -210,9 +217,12 @@ class Solver:
 
     def iterate(self, state: State, control: Control, *, body_stiffness=None,
                 cloth_stiffness=None, compute_energy=True) -> StepResult:
+        cand = state.candidate.detach()
+        if self.dat is not None and self.dat._sub_verified_pos is state.candidate:
+            self.dat._sub_verified_pos = cand
         inputs = self.network_inputs(
             state,
-            state.candidate.detach(),
+            cand,
             body_stiffness=body_stiffness,
             cloth_stiffness=cloth_stiffness,
         )
@@ -228,7 +238,10 @@ class Solver:
         )
 
     def accept(self, state: State, result: StepResult):
-        state.candidate = result.positions.detach()
+        cand = result.positions.detach()
+        if self.dat is not None and self.dat._sub_verified_pos is result.positions:
+            self.dat._sub_verified_pos = cand
+        state.candidate = cand
         state.history = result.history.detach()
         state.iteration += 1
 
@@ -260,6 +273,8 @@ class Solver:
                     compute_energy=is_last and compute_energy,
                 )
                 self.accept(state, result)
+                if self.dat is None and use_optimized() and not is_acl() and not is_last and (iteration + 1) % 4 == 0:
+                    jt.sync([state.candidate, state.history.last_gradient, state.history.last_update, state.history.log_scale])
             self.finish(state)
             return scalar_terms(result.terms) if compute_energy and result is not None else {}
 

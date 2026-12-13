@@ -1,5 +1,3 @@
-"""Episode pool for multi-horizon physical training (100% Pure Jittor, CPU & GPU)."""
-
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 import math
 

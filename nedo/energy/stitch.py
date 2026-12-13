@@ -1,5 +1,3 @@
-"""100% Pure-Jittor seam stitch and body attachment constraint energies (CPU & GPU)."""
-
 import jittor as jt
 
 from ..ops import StaticGatherScatter, to_numpy, vec_norm_sq

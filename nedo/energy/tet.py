@@ -1,5 +1,3 @@
-"""100% Pure-Jittor Stable Neo-Hookean tetrahedral elasticity (Ascend ACL exact-FP32 optimized)."""
-
 import jittor as jt
 import numpy as np
 
@@ -16,12 +14,7 @@ class _TetElasticFn(jt.Function):
 
 
 class TetEnergy:
-    """Add Stable Neo-Hookean tetrahedral elasticity to the base physical objective.
-
-    Uses exact FP32 vector contraction for 3x3 deformation/stress products (avoiding
-    Ascend Cube HF32 down-precision in aclnnBatchMatMul) and StaticGatherScatter
-    for zero-fallback NPU-native force assembly.
-    """
+    """Stable Neo-Hookean tetrahedral elasticity added to the physical objective."""
 
     def __init__(self, base):
         model = base.model
@@ -41,10 +34,8 @@ class TetEnergy:
         self._scatter = StaticGatherScatter(to_numpy(model.tets), len(model.rest))
 
     def _kinematics(self, x: jt.Var):
-        # Single gather (T, 4, 3); ds_t[t, k, r] = (x[j/k/l] - x[i])[t, r]
         xt = x[self._tets]
         ds_t = xt[:, 1:, :] - xt[:, 0:1, :]
-        # Exact IEEE FP32 3x3 contraction: f_t[t, c, r] = sum_k dm_inv_t[t, c, k] * ds_t[t, k, r]
         f_t = (ds_t.unsqueeze(1) * self._dm_inv_t.unsqueeze(3)).sum(dim=2)  # (T, 3, 3)
         f_cyc1 = jt.gather(f_t, 1, self._cyc1.broadcast(f_t.shape))
         f_cyc2 = jt.gather(f_t, 1, self._cyc2.broadcast(f_t.shape))
@@ -59,7 +50,6 @@ class TetEnergy:
         mu, lam = float(self.mu), float(self.lam)
         pressure = (lam * (vec_dot(f_t[:, 0], cof_t[:, 0]) - 1.0 - mu / lam)).reshape(-1, 1, 1)
         stress_t = mu * f_t + pressure * cof_t  # (T, c, r)
-        # h_t[t, k, r] = sum_c vol_dm_inv[t, k, c] * stress_t[t, c, r]
         h_t = (self._vol_dm_inv.unsqueeze(3) * stress_t.unsqueeze(1)).sum(dim=2)  # (T, 3, 3) = (gj, gk, gl)
         gi = -h_t.sum(dim=1, keepdims=True)  # (T, 1, 3)
         per_tet = jt.concat((gi, h_t), dim=1)  # (T, 4, 3)

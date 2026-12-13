@@ -1,10 +1,9 @@
-"""100% Pure-Jittor coupled cloth-body DAT (BodyDAT)."""
-
 from dataclasses import dataclass, replace
 
 import jittor as jt
 import numpy as np
 
+from ..backend import use_optimized
 from ..ops import as_var, bool_and, safe_any, scatter_count_1d, to_numpy
 from ..state import ContactPairs, ContactSnapshot
 from .dat import DAT
@@ -50,7 +49,7 @@ def _cat_1d_i32(a: jt.Var, b: jt.Var) -> jt.Var:
 
 
 class BodyDAT:
-    """Coupled cloth-and-body Divide and Truncate detector & projector."""
+    """Coupled cloth-and-body Divide and Truncate detector and projector."""
 
     def __init__(self, cloth, body: jt.Var, body_faces: jt.Var, solver_config, config: JointBodyConfig):
         self.nv = len(cloth.rest)
@@ -92,7 +91,7 @@ class BodyDAT:
         )
         self.solver_config = replace(solver_config, vt_buffer_size=None, ee_buffer_size=None)
         self._total_edges = int(len(edges_np))
-        self.separated_cross = not bool(config.self_contact)
+        self.separated_cross = (not bool(config.self_contact)) and use_optimized()
 
         if self.separated_cross:
             cloth_ext = float(_primitive_extents_np(cloth_rest_np, cloth_faces_np).max()) if self.nf else 0.0

@@ -9,7 +9,6 @@ from .ops import as_var, vec_cross, vec_normalize
 
 
 def place_panels(rest, initial, components):
-    """Rigidly align each rest panel to its initial 3D placement via Kabsch SVD."""
     result = np.empty_like(rest)
     for component in np.unique(components):
         ids = np.flatnonzero(components == component)
@@ -43,7 +42,6 @@ def attachment_targets(body: jt.Var, ids: jt.Var, barycentric: jt.Var, offsets: 
 
 @dataclass
 class Scene:
-    """Simulation scene containing mesh geometry, collider trajectory, and optional constraints."""
 
     rest: jt.Var
     faces: jt.Var

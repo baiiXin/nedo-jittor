@@ -1,4 +1,4 @@
-"""Run inference on a scene specified by a YAML file (100% Pure Jittor, CPU & GPU)."""
+"""Run inference on a scene specified by a YAML file."""
 import argparse
 from dataclasses import replace
 import json
@@ -10,9 +10,10 @@ import numpy as np
 import yaml
 
 from examples.scenes import generated_scene
+from nedo.backend import SUPPORTED_BACKENDS, SUPPORTED_DEVICES, finalize_process, resolve_runtime
 from nedo.collision.joint import JointBodyConfig
 from nedo.collision.topology import morton_mesh_permutation
-from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
+from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config
 from nedo.energy import StitchEnergy
 from nedo.model import ModelBuilder, TetModelBuilder
 from nedo.nn.network import LearnedOptimizer
@@ -25,6 +26,7 @@ from nedo.state import Control, State
 
 def reorder_scene(scene: Scene):
     """Morton-order vertices and elements for better cache locality."""
+    # Preserve original vertex ordering for pinned scenes so pins_at() indices stay aligned.
     if scene.pin_mask is not None and bool(np.any(to_numpy(scene.pin_mask))):
         return None, None
     elements = scene.tets if scene.tets is not None else scene.faces
@@ -177,10 +179,15 @@ class RolloutRecorder:
 
 
 def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
-                device: str | None = None, max_steps: int | None = None):
+                device: str | None = None, backend: str | None = None, max_steps: int | None = None):
     path = config_path.resolve()
     checkpoint_path = checkpoint_path.resolve()
-    resolved = resolve_device(device)
+    if not path.is_file():
+        raise FileNotFoundError(f"Scene config not found: {path}")
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Weights checkpoint not found: {checkpoint_path}")
+    runtime = resolve_runtime(device, backend)
+    resolved = runtime.device
     plan, config, scene = load_plan_and_scene(path, resolved)
 
     weights = inference_weights(load_checkpoint(checkpoint_path))
@@ -308,6 +315,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path, *,
         result = {
             "case": path.stem,
             "device": resolved,
+            "backend": runtime.backend,
             "weights": str(checkpoint_path),
             "steps": state.frame,
             "total_steps": steps,
@@ -332,17 +340,20 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--weights", type=Path, required=True, help="Model weights checkpoint")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--device", type=str, default=None,
-                        choices=("auto", "cuda", "gpu", "musa", "mthreads", "acl", "npu", "ascend", "rocm", "hip", "mps", "cpu"),
-                        help="Execution backend (default: auto, supports CUDA / MUSA / Ascend ACL / ROCm / MPS / CPU)")
-    parser.add_argument("--steps", type=int, default=None, help="Optional step cap for quick smoke tests")
+    parser.add_argument("--device", type=str, default=None, choices=SUPPORTED_DEVICES)
+    parser.add_argument("--backend", type=str, default=None, choices=SUPPORTED_BACKENDS)
+    parser.add_argument("--steps", type=int, default=None)
     args = parser.parse_args()
-    run_rollout(args.config, args.weights, args.output, device=args.device, max_steps=args.steps)
-    if args.device in ("musa", "mthreads"):
-        import os, sys
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+    try:
+        run_rollout(
+            args.config, args.weights, args.output,
+            device=args.device, backend=args.backend, max_steps=args.steps,
+        )
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        finalize_process(1)
+    finalize_process(0)
 
 
 if __name__ == "__main__":

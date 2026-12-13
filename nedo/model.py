@@ -47,7 +47,6 @@ class Model:
 
 
 class ModelBuilder:
-    """Precompute cloth rest geometry, topology, and collision filters for reusable Model builds."""
 
     def __init__(self, rest, faces, *, pinned=None, stitches=None):
         self.rest = rest
@@ -150,7 +149,6 @@ def _unique_edges_np(cells: np.ndarray) -> np.ndarray:
 
 
 class TetModelBuilder:
-    """Precompute tetrahedral rest geometry, surface topology, and collision filters."""
 
     def __init__(self, rest, tets, *, pinned=None, tet_density=None, tet_stiffness_scale=None):
         self.rest = rest
