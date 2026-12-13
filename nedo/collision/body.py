@@ -7,13 +7,15 @@ import numpy as np
 from trimesh.geometry import faces_to_edges
 from trimesh.graph import connected_component_labels
 
-from ..backend import is_acl, record_host_op, use_optimized
+from ..backend import is_acl, record_host_op, use_native, use_optimized
+from ..backends.ascend import ascendc_body_reduce
 from ..ops import (
     StaticGatherScatter,
     as_var,
     bool_and,
     bool_or,
     expand_slots,
+    safe_max,
     scatter_add_vec3,
     to_numpy,
     vec_cross,
@@ -25,7 +27,7 @@ from ..ops import (
 from ..state import BodyContact, ContactPlanes
 
 _TINY_MESH_FACES = 32
-_MAX_PAD_DEGREE = 12
+_MAX_PAD_DEGREE = 48
 _UP_VEC: jt.Var | None = None
 
 
@@ -155,6 +157,8 @@ class _BodyComponentMesh:
 
         self._local_faces = None
         self._pad_faces = None
+        self._pad_faces_safe = None
+        self._pad_faces_ext = None
         self._v_starts = None
         self._v_counts = None
         self._v_faces = None
@@ -178,6 +182,9 @@ class _BodyComponentMesh:
                     c = counts[vi]
                     pad[vi, :c] = v_faces_np[v_starts_np[vi]:v_ends_np[vi]]
                 self._pad_faces = as_var(pad, jt.int32)
+                self._pad_faces_safe = as_var(np.where(pad >= 0, pad, self.nf).astype(np.int32), jt.int32)
+                pad_ext = np.vstack([pad, np.full((1, max_deg), -1, dtype=np.int32)])
+                self._pad_faces_ext = as_var(pad_ext, jt.int32)
             else:
                 self._v_starts = as_var(v_starts_np, jt.int32)
                 self._v_counts = as_var(counts, jt.int32)
@@ -257,7 +264,13 @@ class _BodyComponentMesh:
         # Pre-fold per-vertex barycentric padding + GEMM tolerance (conservative on ACL HF32 Cube)
         if self._local_faces is not None:
             l2_face = jt.maximum(vec_norm_sq(ab), jt.maximum(vec_norm_sq(ac), vec_norm_sq(bc))) * (1.0 / 3.0)
-            if is_acl():
+            if self._pad_faces_safe is not None and (is_acl() or use_native()):
+                l2_pad = jt.concat((l2_face, jt.zeros((1,), dtype=jt.float32)), dim=0)
+                v_pad_sq = l2_pad[self._pad_faces_safe].max(dim=1)
+                tol = 6.0e-4 if is_acl() else 1.0e-5
+                bias = 6.0e-4 if is_acl() else 1.1e-5
+                self._v_pad_tol = v_pad_sq + v_nsq * tol + bias
+            elif is_acl():
                 record_host_op("body_vpad_max")
                 l2_np = to_numpy(l2_face).astype(np.float32, copy=False)
                 lf_np = to_numpy(self._local_faces).astype(np.int64, copy=False)
@@ -330,6 +343,10 @@ class _BodyComponentMesh:
         d2 = vec_norm_sq(p_k - cl)
 
         if is_acl():
+            if use_native():
+                asc_res = ascendc_body_reduce(q_k, t_k, d2, best_d2, best_face)
+                if asc_res is not None:
+                    return asc_res
             record_host_op("body_reduce_min")
             q_np = to_numpy(q_k).astype(np.int64, copy=False)
             t_np = to_numpy(t_k).astype(np.int32, copy=False)
@@ -447,7 +464,126 @@ class _BodyComponentMesh:
             s0 = s1
         return best_d2, best_face
 
+    def _query_vertex_ball_dense2d(self, pts: jt.Var, best_d2: jt.Var, best_face: jt.Var):
+        n_pts = int(pts.shape[0])
+        v_pos = self._active_pos
+        v_origin = self._v_origin
+        v_nsq = self._v_nsq
+        v_c_t = self._v_c_t
+        v_pad_tol = self._v_pad_tol
+        max_deg = int(self._pad_faces_ext.shape[1])
+        col_idx = jt.arange(self.n_active, dtype=jt.int32).unsqueeze(0)
+
+        pair_budget = 16_000_000 if jt.flags.use_cuda else 2_000_000
+        chunk = max(1, min(n_pts, pair_budget // max(self.n_active, 1)))
+        gemm_tol = 6.0e-4 if is_acl() else 1.0e-5
+
+        d2_chunks = []
+        bf_chunks = []
+        fallback_q = []
+        fallback_v = []
+        cull_parts = []
+
+        for s in range(0, n_pts, chunk):
+            e = min(s + chunk, n_pts)
+            b_len = e - s
+            p = pts[s:e]
+            p_c = p - v_origin
+            p_nsq = vec_norm_sq(p_c).unsqueeze(1)
+            dist_sq = p_nsq + v_nsq.unsqueeze(0) - 2.0 * jt.matmul(p_c, v_c_t)
+            min_idx, _ = jt.argmin(dist_sq, dim=1)
+            exact_d2 = vec_norm_sq(p - v_pos[min_idx])
+
+            cur_bd2 = best_d2[s:e]
+            cur_bf = best_face[s:e]
+            bound_d2 = jt.minimum(cur_bd2, exact_d2)
+            cull_chunk = bound_d2 * 1.001 + 1.0e-6
+            cull_parts.append(cull_chunk)
+
+            hit_mask = dist_sq <= (bound_d2.unsqueeze(1) + p_nsq * gemm_tol + v_pad_tol.unsqueeze(0))
+            row_counts = hit_mask.int32().sum(dim=1)
+            max_m = int(safe_max(row_counts).item())
+            if max_m == 0:
+                d2_chunks.append(cur_bd2)
+                bf_chunks.append(cur_bf)
+                continue
+            if max_m > 16:
+                hb, hv = jt.where(hit_mask)
+                if int(hb.numel()) > 0:
+                    fallback_q.append(hb.int32() + s)
+                    fallback_v.append(hv.int32())
+                d2_chunks.append(cur_bd2)
+                bf_chunks.append(cur_bf)
+                continue
+
+            act = jt.where(row_counts > 0)[0].int32()
+            n_act_rows = int(act.numel())
+            sub_work = jt.where(hit_mask[act], dist_sq[act], 1.0e30)
+            top_v_list = []
+            for step_m in range(max_m):
+                vi, vd = jt.argmin(sub_work, dim=1)
+                vi_i32 = vi.int32()
+                top_v_list.append(jt.where(vd < 1.0e29, vi_i32, self.n_active))
+                if step_m + 1 < max_m:
+                    sub_work = jt.where(col_idx == vi_i32.unsqueeze(1), 1.0e30, sub_work)
+            top_v = top_v_list[0].unsqueeze(1) if max_m == 1 else jt.stack(top_v_list, dim=1)
+            k_cand = max_m * max_deg
+            cand_tris = self._pad_faces_ext[top_v].reshape(n_act_rows, k_cand)
+
+            sub_chunk = max(1, 500_000 // max(k_cand, 1))
+            if n_act_rows < b_len or n_act_rows > sub_chunk:
+                cur_bd2 = cur_bd2.clone()
+                cur_bf = cur_bf.clone()
+
+            for r0 in range(0, n_act_rows, sub_chunk):
+                r1 = min(r0 + sub_chunk, n_act_rows)
+                rows = act[r0:r1]
+                ct = cand_tris[r0:r1]
+                valid_t = ct >= 0
+                safe_t = jt.maximum(ct, 0)
+                p_sub = p[rows].unsqueeze(1)
+                t_lo = self._tri_lo[safe_t]
+                t_hi = self._tri_hi[safe_t]
+                dx = jt.maximum(0.0, jt.maximum(t_lo[..., 0] - p_sub[..., 0], p_sub[..., 0] - t_hi[..., 0]))
+                dy = jt.maximum(0.0, jt.maximum(t_lo[..., 1] - p_sub[..., 1], p_sub[..., 1] - t_hi[..., 1]))
+                dz = jt.maximum(0.0, jt.maximum(t_lo[..., 2] - p_sub[..., 2], p_sub[..., 2] - t_hi[..., 2]))
+                keep_2d = bool_and(valid_t, dx * dx + dy * dy + dz * dz <= cull_chunk[rows].unsqueeze(1))
+
+                cl, _ = triangle_closest_point(self._pa[safe_t], self._pb[safe_t], self._pc[safe_t], p_sub)
+                d2_2d = jt.where(keep_2d, vec_norm_sq(p_sub - cl), 1.0e32)
+                min_d2 = d2_2d.min(dim=1)
+                rb_d2 = cur_bd2[rows]
+                rb_f = cur_bf[rows]
+                improved = bool_and(min_d2 < 1.0e30, bool_or(rb_f < 0, min_d2 < rb_d2))
+                new_bd2 = jt.where(improved, min_d2, rb_d2)
+                is_win = bool_and(keep_2d, d2_2d <= new_bd2.unsqueeze(1) * (1.0 + 1e-6) + 1e-12)
+                if self.nf < 16_000_000:
+                    win_face = jt.where(is_win, ct.float32(), 1.0e30).min(dim=1).int32()
+                else:
+                    win_face = jt.where(is_win, ct, 2147483647).min(dim=1)
+                new_bf = jt.where(improved, win_face, rb_f)
+                if n_act_rows == b_len and n_act_rows <= sub_chunk:
+                    cur_bd2 = new_bd2
+                    cur_bf = new_bf
+                else:
+                    cur_bd2[rows] = new_bd2
+                    cur_bf[rows] = new_bf
+
+            d2_chunks.append(cur_bd2)
+            bf_chunks.append(cur_bf)
+
+        out_d2 = d2_chunks[0] if len(d2_chunks) == 1 else jt.concat(d2_chunks, dim=0)
+        out_bf = bf_chunks[0] if len(bf_chunks) == 1 else jt.concat(bf_chunks, dim=0)
+        if fallback_q:
+            hq = fallback_q[0] if len(fallback_q) == 1 else jt.concat(fallback_q, dim=0)
+            hv = fallback_v[0] if len(fallback_v) == 1 else jt.concat(fallback_v, dim=0)
+            cull_d2 = cull_parts[0] if len(cull_parts) == 1 else jt.concat(cull_parts, dim=0)
+            return self._expand_and_reduce_vertex_hits(pts, hq, hv, n_pts, out_d2, out_bf, cull_d2)
+        return out_d2, out_bf
+
     def _query_vertex_ball(self, pts: jt.Var, best_d2: jt.Var, best_face: jt.Var):
+        if use_native() and self._pad_faces_ext is not None:
+            return self._query_vertex_ball_dense2d(pts, best_d2, best_face)
         n_pts = int(pts.shape[0])
         v_pos = self._active_pos
         v_origin = self._v_origin

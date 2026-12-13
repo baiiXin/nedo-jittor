@@ -490,12 +490,10 @@ def query_cross_cloth_body(
 ):
     empty = jt.empty((0,), dtype=jt.int32)
     r = float(radius)
+    r_v = scalar_var(r)
     cloth_pos = positions[:nv]
-    c_lo = cloth_pos.min(dim=0) - r
-    c_hi = cloth_pos.max(dim=0) + r
-    c_lo_np = to_numpy(c_lo)
-    c_hi_np = to_numpy(c_hi)
-    pos_np = to_numpy(positions)
+    c_lo = cloth_pos.min(dim=0) - r_v
+    c_hi = cloth_pos.max(dim=0) + r_v
 
     vt_v_parts = []
     vt_f_parts = []
@@ -507,15 +505,19 @@ def query_cross_cloth_body(
             return empty
         return parts[0] if len(parts) == 1 else jt.concat(parts, dim=0)
 
-    bsv_np = to_numpy(body_surface_verts).astype(np.int32, copy=False)
-    if len(bsv_np) > 0:
-        bv_pts = pos_np[bsv_np]
-        bv_mask = np.all((bv_pts >= c_lo_np) & (bv_pts <= c_hi_np), axis=1)
-        bv_near_np = bsv_np[bv_mask]
-        if len(bv_near_np) > 0:
-            bv_near = as_var(bv_near_np, jt.int32)
+    bsv = body_surface_verts.int32()
+    if int(bsv.numel()) > 0:
+        bv_pts = positions[bsv]
+        bv_mask = bool_and(
+            bv_pts[:, 0] >= c_lo[0], bv_pts[:, 0] <= c_hi[0],
+            bv_pts[:, 1] >= c_lo[1], bv_pts[:, 1] <= c_hi[1],
+            bv_pts[:, 2] >= c_lo[2], bv_pts[:, 2] <= c_hi[2],
+        )
+        bv_keep = jt.where(bv_mask)[0]
+        if int(bv_keep.numel()) > 0:
+            bv_near = bsv[bv_keep]
             v_hit, f_hit, _ = _query_vt(
-                positions, cloth_faces, 0, r,
+                positions, cloth_faces.int32(), 0, r,
                 filter_keys=None, limit=None, skip_body_body_nv=0, check_shared_vertex=False,
                 query_verts=bv_near,
             )
@@ -523,21 +525,27 @@ def query_cross_cloth_body(
                 vt_v_parts.append(v_hit)
                 vt_f_parts.append(f_hit)
 
-    bf_np = to_numpy(body_faces).astype(np.int32, copy=False)
-    if len(bf_np) > 0:
-        bf_pts = pos_np[bf_np]
-        bf_lo = bf_pts.min(axis=1)
-        bf_hi = bf_pts.max(axis=1)
-        bf_ov = np.all((bf_hi >= c_lo_np) & (bf_lo <= c_hi_np), axis=1)
-        bf_idx = np.flatnonzero(bf_ov)
-        if len(bf_idx) > 0:
-            bf_ext = (bf_hi[bf_idx] - bf_lo[bf_idx]).max(axis=1)
-            for sub_mask in (bf_ext <= small_thresh, bf_ext > small_thresh):
-                sub_ids = bf_idx[sub_mask]
-                if len(sub_ids) == 0:
+    bf = body_faces.int32()
+    if int(bf.shape[0]) > 0:
+        bf0, bf1, bf2 = positions[bf[:, 0]], positions[bf[:, 1]], positions[bf[:, 2]]
+        bf_lo = jt.minimum(bf0, jt.minimum(bf1, bf2))
+        bf_hi = jt.maximum(bf0, jt.maximum(bf1, bf2))
+        bf_ov = bool_and(
+            bf_hi[:, 0] >= c_lo[0], bf_lo[:, 0] <= c_hi[0],
+            bf_hi[:, 1] >= c_lo[1], bf_lo[:, 1] <= c_hi[1],
+            bf_hi[:, 2] >= c_lo[2], bf_lo[:, 2] <= c_hi[2],
+        )
+        bf_idx = jt.where(bf_ov)[0].int32()
+        if int(bf_idx.numel()) > 0:
+            bf_ext = (bf_hi[bf_idx] - bf_lo[bf_idx]).max(dim=1)
+            st_v = scalar_var(float(small_thresh))
+            for is_small in (True, False):
+                sub_sel = jt.where(bf_ext <= st_v if is_small else bf_ext > st_v)[0]
+                if int(sub_sel.numel()) == 0:
                     continue
-                sub_faces = as_var(bf_np[sub_ids], jt.int32)
-                sub_map = as_var((sub_ids + nf).astype(np.int32), jt.int32)
+                sub_ids = bf_idx[sub_sel]
+                sub_faces = bf[sub_ids]
+                sub_map = sub_ids + int(nf)
                 v_hit, f_hit, _ = _query_vt(
                     positions, sub_faces, nv, r,
                     filter_keys=None, limit=None, skip_body_body_nv=0, check_shared_vertex=False,
@@ -546,23 +554,29 @@ def query_cross_cloth_body(
                     vt_v_parts.append(v_hit)
                     vt_f_parts.append(sub_map[f_hit])
 
-    be_np = to_numpy(body_edges).astype(np.int32, copy=False)
-    if len(be_np) > 0:
-        be_pts = pos_np[be_np]
-        be_lo = be_pts.min(axis=1)
-        be_hi = be_pts.max(axis=1)
-        be_ov = np.all((be_hi >= c_lo_np) & (be_lo <= c_hi_np), axis=1)
-        be_idx = np.flatnonzero(be_ov)
-        if len(be_idx) > 0:
-            be_ext = (be_hi[be_idx] - be_lo[be_idx]).max(axis=1)
-            for sub_mask in (be_ext <= small_thresh, be_ext > small_thresh):
-                sub_ids = be_idx[sub_mask]
-                if len(sub_ids) == 0:
+    be = body_edges.int32()
+    if int(be.shape[0]) > 0:
+        be0, be1 = positions[be[:, 0]], positions[be[:, 1]]
+        be_lo = jt.minimum(be0, be1)
+        be_hi = jt.maximum(be0, be1)
+        be_ov = bool_and(
+            be_hi[:, 0] >= c_lo[0], be_lo[:, 0] <= c_hi[0],
+            be_hi[:, 1] >= c_lo[1], be_lo[:, 1] <= c_hi[1],
+            be_hi[:, 2] >= c_lo[2], be_lo[:, 2] <= c_hi[2],
+        )
+        be_idx = jt.where(be_ov)[0].int32()
+        if int(be_idx.numel()) > 0:
+            be_ext = (be_hi[be_idx] - be_lo[be_idx]).max(dim=1)
+            st_v = scalar_var(float(small_thresh))
+            for is_small in (True, False):
+                sub_sel = jt.where(be_ext <= st_v if is_small else be_ext > st_v)[0]
+                if int(sub_sel.numel()) == 0:
                     continue
-                sub_edges = as_var(be_np[sub_ids], jt.int32)
-                sub_map = as_var((sub_ids + ne).astype(np.int32), jt.int32)
+                sub_ids = be_idx[sub_sel]
+                sub_edges = be[sub_ids]
+                sub_map = sub_ids + int(ne)
                 ea_hit, eb_hit, _ = _query_ee(
-                    positions, cloth_edges, sub_edges, r, float(epsilon),
+                    positions, cloth_edges.int32(), sub_edges, r, float(epsilon),
                     self_query=False, filter_keys=None, limit=None, skip_body_body_nv=0,
                 )
                 if int(ea_hit.numel()) > 0:

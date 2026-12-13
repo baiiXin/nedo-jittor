@@ -1,7 +1,8 @@
 import jittor as jt
 import numpy as np
 
-from .backend import is_acl, is_musa, record_host_op, use_optimized
+from .backend import is_acl, is_musa, record_host_op, use_native, use_optimized
+from .backends.ascend import acl_expand_slots, acl_scatter_min_1d, acl_searchsorted
 
 _CROSS_1_CACHE: jt.Var | None = None
 _CROSS_2_CACHE: jt.Var | None = None
@@ -95,6 +96,29 @@ def scatter_count_1d(idx: jt.Var, n_bins: int) -> jt.Var:
 def scatter_min_1d(idx: jt.Var, val: jt.Var, n_bins: int, init_val: float = 1.0) -> jt.Var:
     if int(idx.numel()) == 0 or n_bins == 0:
         return jt.full((int(n_bins),), float(init_val), dtype=jt.float32)
+    if is_acl() and use_native():
+        acl_out = acl_scatter_min_1d(idx, val, int(n_bins), float(init_val))
+        if acl_out is not None:
+            return acl_out
+    if use_native():
+        init_v = scalar_var(float(init_val))
+        vf = val.float32()
+        trunc = jt.where(vf < init_v)[0]
+        k = int(trunc.numel())
+        if k == 0:
+            return jt.zeros((int(n_bins),), dtype=jt.float32) + init_v
+        if k <= 2048:
+            sub_idx = idx[trunc].int32()
+            sub_val = vf[trunc]
+            same = sub_idx.unsqueeze(1) == sub_idx.unsqueeze(0)
+            min_entry = jt.where(same, sub_val.unsqueeze(0).broadcast((k, k)), init_v.unsqueeze(0)).min(dim=1)
+            grid_f = jt.arange(k, dtype=jt.float32)
+            first_pos = jt.where(same, grid_f.unsqueeze(0).broadcast((k, k)), 1.0e9).min(dim=1).int32()
+            uniq = jt.where(first_pos == jt.arange(k, dtype=jt.int32))[0]
+            u_idx = sub_idx[uniq]
+            u_val = min_entry[uniq]
+            hit = scatter_add_1d(u_idx, jt.ones((int(uniq.numel()),), dtype=jt.float32), int(n_bins)) > 0.5
+            return jt.where(hit, scatter_add_1d(u_idx, u_val, int(n_bins)), init_v)
     if is_acl():
         record_host_op("scatter_min_1d")
         out_np = np.full((int(n_bins),), float(init_val), dtype=np.float32)
@@ -208,6 +232,10 @@ def safe_isfinite(x: jt.Var) -> jt.Var:
 def safe_searchsorted(sorted_seq: jt.Var, values: jt.Var, *, right: bool = False) -> jt.Var:
     if is_musa() and use_optimized():
         return jt.searchsorted(sorted_seq, values, right=right)
+    if is_acl() and use_native():
+        acl_out = acl_searchsorted(sorted_seq, values, right=right)
+        if acl_out is not None:
+            return acl_out
     jt.sync([sorted_seq, values])
     if is_acl():
         record_host_op("searchsorted")
@@ -219,6 +247,10 @@ def safe_searchsorted(sorted_seq: jt.Var, values: jt.Var, *, right: bool = False
 
 
 def expand_slots(counts: jt.Var, cum: jt.Var | None, total: int) -> tuple[jt.Var, jt.Var]:
+    if is_acl() and use_native():
+        acl_pair = acl_expand_slots(counts, cum, total)
+        if acl_pair is not None:
+            return acl_pair
     if is_acl():
         record_host_op("expand_slots")
         c_np = to_numpy(counts).astype(np.int64, copy=False)
