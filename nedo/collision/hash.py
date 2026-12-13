@@ -4,7 +4,8 @@ import jittor as jt
 import numpy as np
 
 from ..config import SolverConfig
-from ..backend import is_acl, use_optimized
+from ..backend import is_acl, use_native, use_optimized
+from ..backends.musa import hash_narrow_ee_simt, hash_narrow_vt_simt
 from ..ops import (
     as_var,
     bool_and,
@@ -284,6 +285,17 @@ def _query_vt(
             v_global = query_verts[v_id]
         else:
             v_global = v_id
+        if use_native():
+            mask2 = hash_narrow_vt_simt(
+                positions, faces, f_lo, f_hi, v_global, f_id, r_sq,
+                check_shared_vertex=check_shared_vertex, skip_body_body_nv=skip_body_body_nv,
+            )
+            keep2 = jt.where(mask2)[0]
+            if int(keep2.numel()) == 0:
+                continue
+            src_parts.append(v_global[keep2])
+            dst_parts.append(f_id[keep2])
+            continue
         vpx, vpy, vpz = px[v_global], py[v_global], pz[v_global]
         dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_id] - vpx, vpx - f_hi_x[f_id]))
         dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_id] - vpy, vpy - f_hi_y[f_id]))
@@ -420,6 +432,25 @@ def _query_ee(
         slot, local = expand_slots(b_counts, cum, batch_total)
         eb = order[b_starts[slot] + local]
         ea = b_rows[slot]
+
+        if use_native():
+            mask2 = hash_narrow_ee_simt(
+                positions, src_edges, dst_edges, s_lo, s_hi, d_lo, d_hi,
+                ea, eb, slot, b_same, r_sq, float(epsilon),
+                self_query=self_query, half=half, skip_body_body_nv=skip_body_body_nv,
+            )
+            keep2 = jt.where(mask2)[0]
+            if int(keep2.numel()) == 0:
+                continue
+            ea_out = ea[keep2]
+            eb_out = eb[keep2]
+            if half:
+                c_min = jt.minimum(ea_out, eb_out)
+                c_max = jt.maximum(ea_out, eb_out)
+                ea_out, eb_out = c_min, c_max
+            src_parts.append(ea_out)
+            dst_parts.append(eb_out)
+            continue
 
         dx = jt.maximum(0.0, jt.maximum(d_lo_x[eb] - s_hi_x[ea], s_lo_x[ea] - d_hi_x[eb]))
         dy = jt.maximum(0.0, jt.maximum(d_lo_y[eb] - s_hi_y[ea], s_lo_y[ea] - d_hi_y[eb]))

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 import jittor as jt
 
-from ..backend import use_optimized
+from ..backend import use_native, use_optimized
+from ..backends.musa import dat_fractions_simt
 from ..ops import bool_and, bool_not, bool_or, safe_any, safe_max, scalar_var, scatter_min_1d, vec_dot, vec_norm, vec_norm_sq
 from ..state import ContactPairs, ContactSnapshot
 from .separators import ee_division_plane, plane_truncation_t, separation_eps, vt_division_plane
@@ -173,6 +174,29 @@ class DAT:
         ee_n = int(pairs.edge_a.numel())
         id_parts = []
         t_parts = []
+
+        if use_native() and (vt_n > 0 or ee_n > 0):
+            if vt_n > 0:
+                fa, fb, fc = self._fa, self._fb, self._fc
+                pa, pb, pc = current[fa], current[fb], current[fc]
+                f_mot = jt.maximum(disp_len[fa], jt.maximum(disp_len[fb], disp_len[fc]))
+                f_lo, f_hi = _expand_box(jt.minimum(pa, jt.minimum(pb, pc)), jt.maximum(pa, jt.maximum(pb, pc)), f_mot)
+            else:
+                f_lo = f_hi = jt.empty((0, 3), dtype=jt.float32)
+            if ee_n > 0:
+                ea_v0, ea_v1 = self._e0, self._e1
+                epa, epb = current[ea_v0], current[ea_v1]
+                e_mot = jt.maximum(disp_len[ea_v0], disp_len[ea_v1])
+                e_lo, e_hi = _expand_box(jt.minimum(epa, epb), jt.maximum(epa, epb), e_mot)
+            else:
+                e_lo = e_hi = jt.empty((0, 3), dtype=jt.float32)
+            fractions = dat_fractions_simt(
+                current, displacement, v_lo, v_hi,
+                self.faces, f_lo, f_hi, pairs.vertex_ids, pairs.face_ids,
+                self.edges, e_lo, e_hi, pairs.edge_a, pairs.edge_b, self.gamma,
+            )
+            vt_n = 0
+            ee_n = 0
 
         if vt_n > 0:
             fa, fb, fc = self._fa, self._fb, self._fc

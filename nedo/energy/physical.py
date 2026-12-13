@@ -1,7 +1,8 @@
 import jittor as jt
 import numpy as np
 
-from ..backend import use_optimized
+from ..backend import use_native, use_optimized
+from ..backends.musa import bending_terms_simt, cloth_contact_simt, stretching_terms_simt
 from ..collision.body import triangle_closest_point
 from ..collision.separators import _closest_edge_edge_st, separation_eps
 from ..config import SolverConfig
@@ -100,6 +101,13 @@ def _stretching_terms(
         grad = jt.zeros((n_verts, 3), dtype=jt.float32) if need_grad else None
         return val, grad
 
+    if use_native() and isinstance(mu, (int, float)):
+        p_var = jt.array(np.array([mu, bulk, slope], dtype=np.float32))
+        return stretching_terms_simt(
+            x.float32(), faces.int32(), dm.float32().reshape(-1, 4), area.float32(), p_var, n_verts,
+            need_value=need_value, need_grad=need_grad,
+        )
+
     if face_cols is not None:
         fi, fj, fk = face_cols
         xi = x[fi]
@@ -161,6 +169,12 @@ def _bending_terms(
         val = jt.zeros((1,), dtype=jt.float32)[0] if need_value else None
         grad = jt.zeros((n_verts, 3), dtype=jt.float32) if need_grad else None
         return val, grad
+
+    if use_native():
+        return bending_terms_simt(
+            x.float32(), hinges.int32(), weight.float32(), n_verts,
+            need_value=need_value, need_grad=need_grad,
+        )
 
     if hinge_cols is not None:
         hi, hj, hk, hl = hinge_cols
@@ -359,6 +373,13 @@ def _cloth_contact_terms(
     max_coord = jt.maximum(1.0, jt.abs(x).max())
     cutoff = radius + 40.0 * separation_eps(max_coord)
     cutoff_sq = cutoff * cutoff
+
+    if use_native():
+        return cloth_contact_simt(
+            x.float32(), current.float32(), faces.int32(), edges.int32(), cloth_pairs,
+            radius, stiffness, friction, epsilon, edge_eps, cutoff_sq,
+            need_value=need_value, need_grad=need_grad, split_grads=split_grads,
+        )
 
     if n_vt > 0:
         v_ids = cloth_pairs.vertex_ids

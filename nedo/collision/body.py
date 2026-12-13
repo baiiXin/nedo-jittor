@@ -7,7 +7,8 @@ import numpy as np
 from trimesh.geometry import faces_to_edges
 from trimesh.graph import connected_component_labels
 
-from ..backend import is_acl, record_host_op, use_optimized
+from ..backend import is_acl, record_host_op, use_native, use_optimized
+from ..backends.musa import body_reduce_candidates_simt
 from ..ops import (
     StaticGatherScatter,
     as_var,
@@ -311,6 +312,13 @@ class _BodyComponentMesh:
         if int(q_idx.numel()) == 0:
             return best_d2, best_face
 
+        ref_d2 = best_d2 if cull_d2 is None else cull_d2
+        if use_native():
+            return body_reduce_candidates_simt(
+                pts, q_idx, tri_idx, self._pa, self._pb, self._pc,
+                self._tri_lo, self._tri_hi, n_pts, best_d2, best_face, ref_d2,
+            )
+
         p_c = pts[q_idx]
         t_lo = self._tri_lo[tri_idx]
         t_hi = self._tri_hi[tri_idx]
@@ -318,7 +326,6 @@ class _BodyComponentMesh:
         dy = jt.maximum(0.0, jt.maximum(t_lo[:, 1] - p_c[:, 1], p_c[:, 1] - t_hi[:, 1]))
         dz = jt.maximum(0.0, jt.maximum(t_lo[:, 2] - p_c[:, 2], p_c[:, 2] - t_hi[:, 2]))
         box_d2 = dx * dx + dy * dy + dz * dz
-        ref_d2 = best_d2 if cull_d2 is None else cull_d2
         keep = jt.where(box_d2 <= ref_d2[q_idx])[0]
         if int(keep.numel()) == 0:
             return best_d2, best_face

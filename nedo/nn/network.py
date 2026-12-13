@@ -5,7 +5,8 @@ import jittor as jt
 from jittor import nn
 import numpy as np
 
-from ..backend import is_acl, use_optimized
+from ..backend import is_acl, use_native, use_optimized
+from ..backends.musa import CSRNeighborMean
 from ..ops import as_var, segment_reduce_1d, to_numpy
 from ..state import History
 
@@ -115,6 +116,11 @@ class MeshGraph:
     symmetric: bool = False
     gather_table: jt.Var | None = None
     transpose_table: jt.Var | None = None
+    csr_starts: jt.Var | None = None
+    csr_counts: jt.Var | None = None
+    t_starts: jt.Var | None = None
+    t_counts: jt.Var | None = None
+    t_dst: jt.Var | None = None
 
     @classmethod
     def build(cls, edges: jt.Var, vertices: int, *, symmetric: bool = False) -> "MeshGraph":
@@ -126,6 +132,17 @@ class MeshGraph:
         counts = np.bincount(destinations, minlength=vertices).astype(np.int64)
         row_ptr_np = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
         inv_deg_np = (1.0 / np.maximum(counts, 1)).astype(np.float32)[:, None]
+        csr_starts = as_var(row_ptr_np[:-1].astype(np.int32), jt.int32)
+        csr_counts = as_var(counts.astype(np.int32), jt.int32)
+        if symmetric:
+            t_starts, t_counts, t_dst = csr_starts, csr_counts, None
+        else:
+            t_ord = np.argsort(sources, kind="stable")
+            t_cnt_np = np.bincount(sources, minlength=vertices).astype(np.int64)
+            t_ptr_np = np.concatenate(([0], np.cumsum(t_cnt_np))).astype(np.int64)
+            t_starts = as_var(t_ptr_np[:-1].astype(np.int32), jt.int32)
+            t_counts = as_var(t_cnt_np.astype(np.int32), jt.int32)
+            t_dst = as_var(destinations[t_ord].astype(np.int32), jt.int32)
         g_table = None
         t_table = None
         if use_optimized() or is_acl():
@@ -137,8 +154,9 @@ class MeshGraph:
                 else:
                     t_table_np = _build_gather_table_np(destinations, sources, int(vertices))
                     t_table = as_var(t_table_np, jt.int32) if t_table_np is not None else None
+        neighbors_var = as_var(neighbors_np, jt.int32)
         return cls(
-            neighbors=as_var(neighbors_np, jt.int32),
+            neighbors=neighbors_var,
             row_ptr=as_var(row_ptr_np, jt.int64),
             dst_ids=as_var(dst_sorted, jt.int32),
             inv_degree=as_var(inv_deg_np, jt.float32),
@@ -146,6 +164,11 @@ class MeshGraph:
             symmetric=symmetric,
             gather_table=g_table,
             transpose_table=t_table,
+            csr_starts=csr_starts,
+            csr_counts=csr_counts,
+            t_starts=t_starts,
+            t_counts=t_counts,
+            t_dst=neighbors_var if symmetric else t_dst,
         )
 
     @property
@@ -169,6 +192,18 @@ class MeshGraph:
         v_count = self.vertices
         if int(self.neighbors.numel()) == 0:
             return jt.zeros_like(values)
+        if use_native() and self.csr_starts is not None and self.t_dst is not None:
+            mean = CSRNeighborMean.apply(
+                flat,
+                self.csr_starts,
+                self.csr_counts,
+                self.neighbors,
+                inv_degree.reshape(-1),
+                self.t_starts,
+                self.t_counts,
+                self.t_dst,
+            )
+            return mean.cast(values.dtype).reshape(values.shape)
         if (use_optimized() or is_acl()) and self.gather_table is not None and self.transpose_table is not None:
             mean = _GatherNeighborMean.apply(flat, self.gather_table, inv_degree, self.transpose_table)
             return mean.cast(values.dtype).reshape(values.shape)

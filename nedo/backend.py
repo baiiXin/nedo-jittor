@@ -11,7 +11,7 @@ SUPPORTED_DEVICES = (
     "auto", "cuda", "gpu", "musa", "mthreads",
     "ascend", "acl", "npu", "rocm", "hip", "mps", "cpu",
 )
-SUPPORTED_BACKENDS = ("auto", "jittor", "optimized")
+SUPPORTED_BACKENDS = ("auto", "jittor", "optimized", "native")
 
 
 @dataclass(frozen=True)
@@ -188,7 +188,23 @@ def resolve_runtime(device: str | None = None, backend: str | None = None) -> Ru
         else:
             resolved_dev = "cpu"
 
-    resolved_back = "optimized" if req_back in ("auto", "optimized") else "jittor"
+    if req_back == "jittor":
+        resolved_back = "jittor"
+    elif req_back == "optimized":
+        resolved_back = "optimized"
+    elif req_back == "native":
+        if resolved_dev not in ("musa", "cuda", "rocm"):
+            raise RuntimeError(f"Native SIMT backend requires a GPU runtime, got device={resolved_dev!r}.")
+        from .backends.musa import musa_kernels_available
+        if not musa_kernels_available():
+            raise RuntimeError("Native SIMT jt.code compilation failed on this runtime.")
+        resolved_back = "native"
+    else:
+        if resolved_dev in ("musa", "cuda"):
+            from .backends.musa import musa_kernels_available
+            resolved_back = "native" if musa_kernels_available() else "optimized"
+        else:
+            resolved_back = "optimized"
     dev_name, verified = _probe_device_name(resolved_dev)
     _CURRENT_RUNTIME = RuntimeInfo(
         requested_device=req_dev,
@@ -219,7 +235,11 @@ def is_musa() -> bool:
 
 
 def use_optimized() -> bool:
-    return _CURRENT_RUNTIME.backend == "optimized"
+    return _CURRENT_RUNTIME.backend in ("optimized", "native")
+
+
+def use_native() -> bool:
+    return _CURRENT_RUNTIME.backend == "native"
 
 
 def record_host_op(name: str):
