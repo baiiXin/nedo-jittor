@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import jittor as jt
 
-from ..ops import bool_and, bool_not, bool_or, scatter_min_1d, vec_dot, vec_norm, vec_norm_sq
+from ..ops import bool_and, bool_not, bool_or, safe_any, scatter_min_1d, vec_dot, vec_norm, vec_norm_sq
 from ..state import ContactSnapshot
 from .separators import ee_division_plane, plane_truncation_t, separation_eps, vt_division_plane
 
@@ -165,10 +165,10 @@ class DAT:
         positions = current + direction * budget.unsqueeze(-1)
 
         refresh_radius = r * (1.0 - 1.0e-6)
-        need_ref = bool_or(budget < 1.0, vec_norm(positions - snapshot.reference) >= refresh_radius).any().int32()
+        need_ref = safe_any(bool_or(budget < 1.0, vec_norm(positions - snapshot.reference) >= refresh_radius)).int32()
         if track_moved_from >= 0:
             if track_moved_from < n_verts:
-                moved = (positions[track_moved_from:] != current[track_moved_from:]).any().int32()
+                moved = safe_any(positions[track_moved_from:] != current[track_moved_from:]).int32()
             else:
                 moved = jt.zeros((1,), dtype=jt.int32)[0]
             refresh = jt.stack((need_ref, moved), dim=0)

@@ -105,13 +105,11 @@ class Solver:
         if mode == "inertial" or gravity_step == 0.0:
             target = inertial
         elif mode == "gravity":
-            target = inertial.clone()
-            target[:, 1] = target[:, 1] - gravity_step
+            target = jt.stack((inertial[:, 0], inertial[:, 1] - gravity_step, inertial[:, 2]), dim=-1)
         else:
             prev_vel = state.velocity if state.previous_velocity is None else state.previous_velocity
             dy = jt.clamp((prev_vel[:, 1] - state.velocity[:, 1]) * dt, 0.0, gravity_step)
-            target = inertial.clone()
-            target[:, 1] = target[:, 1] - dy
+            target = jt.stack((inertial[:, 0], inertial[:, 1] - dy, inertial[:, 2]), dim=-1)
         if self.has_pins:
             inertial = inertial.clone()
             inertial[self.pin_indices] = control.pin_targets
@@ -129,7 +127,10 @@ class Solver:
             if self.prescribe_pins and self.has_pins:
                 state.positions = self.constrain(state.positions, control)
             if self.body_query is not None:
-                state.body_contact = self.body_query.query(state.positions, control.body_next, control.body_current)
+                cull_r = max(0.10, 10.0 * float(self.model.config.body_contact_radius))
+                state.body_contact = self.body_query.query(
+                    state.positions, control.body_next, control.body_current, cull_radius=cull_r,
+                )
             else:
                 state.body_contact = None
             if state.previous_velocity is None:

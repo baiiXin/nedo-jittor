@@ -1,8 +1,9 @@
-"""100% Pure-Jittor Stable Neo-Hookean tetrahedral elasticity (CPU & GPU)."""
+"""100% Pure-Jittor Stable Neo-Hookean tetrahedral elasticity (Ascend ACL exact-FP32 optimized)."""
 
 import jittor as jt
+import numpy as np
 
-from ..ops import scatter_add_vec3, vec_cross, vec_dot
+from ..ops import StaticGatherScatter, as_var, to_numpy, vec_cross, vec_dot
 
 
 class _TetElasticFn(jt.Function):
@@ -15,7 +16,12 @@ class _TetElasticFn(jt.Function):
 
 
 class TetEnergy:
-    """Add Stable Neo-Hookean tetrahedral elasticity to the base physical objective."""
+    """Add Stable Neo-Hookean tetrahedral elasticity to the base physical objective.
+
+    Uses exact FP32 vector contraction for 3x3 deformation/stress products (avoiding
+    Ascend Cube HF32 down-precision in aclnnBatchMatMul) and StaticGatherScatter
+    for zero-fallback NPU-native force assembly.
+    """
 
     def __init__(self, base):
         model = base.model
@@ -23,46 +29,49 @@ class TetEnergy:
         self.model = model
         self.mu, self.lam = model.tet_material.lame
         self._tets = model.tets.int32()
-        self._dm_inv = model.tet_dm_inverse
+        self._dm_inv = model.tet_dm_inverse.float32()
+        self._dm_inv_t = self._dm_inv.transpose(0, 2, 1).clone()  # (T, c, k)
         if model.tet_stiffness_scale is not None:
-            self._volume = model.tet_volume * model.tet_stiffness_scale
+            self._volume = (model.tet_volume * model.tet_stiffness_scale).float32()
         else:
-            self._volume = model.tet_volume
+            self._volume = model.tet_volume.float32()
+        self._vol_dm_inv = (self._volume.reshape(-1, 1, 1) * self._dm_inv).clone()  # (T, k, c)
+        self._cyc1 = as_var(np.array([1, 2, 0], dtype=np.int32), jt.int32).reshape(1, 3, 1)
+        self._cyc2 = as_var(np.array([2, 0, 1], dtype=np.int32), jt.int32).reshape(1, 3, 1)
+        self._scatter = StaticGatherScatter(to_numpy(model.tets), len(model.rest))
 
     def _kinematics(self, x: jt.Var):
-        i, j, k, l = self._tets[:, 0], self._tets[:, 1], self._tets[:, 2], self._tets[:, 3]
-        ds = jt.stack((x[j] - x[i], x[k] - x[i], x[l] - x[i]), dim=-1)  # (T, 3, 3)
-        f = jt.matmul(ds, self._dm_inv)  # (T, 3, 3)
-        f0, f1, f2 = f[:, :, 0], f[:, :, 1], f[:, :, 2]
-        c0 = vec_cross(f1, f2)
-        c1 = vec_cross(f2, f0)
-        c2 = vec_cross(f0, f1)
-        return i, j, k, l, f0, f1, f2, c0, c1, c2
+        # Single gather (T, 4, 3); ds_t[t, k, r] = (x[j/k/l] - x[i])[t, r]
+        xt = x[self._tets]
+        ds_t = xt[:, 1:, :] - xt[:, 0:1, :]
+        # Exact IEEE FP32 3x3 contraction: f_t[t, c, r] = sum_k dm_inv_t[t, c, k] * ds_t[t, k, r]
+        f_t = (ds_t.unsqueeze(1) * self._dm_inv_t.unsqueeze(3)).sum(dim=2)  # (T, 3, 3)
+        f_cyc1 = jt.gather(f_t, 1, self._cyc1.broadcast(f_t.shape))
+        f_cyc2 = jt.gather(f_t, 1, self._cyc2.broadcast(f_t.shape))
+        cof_t = vec_cross(f_cyc1, f_cyc2)  # (T, 3, 3)
+        return f_t, cof_t
 
     def _tet_grad(self, x: jt.Var) -> jt.Var:
         n_verts = int(x.shape[0])
         if int(self._tets.shape[0]) == 0:
             return jt.zeros((n_verts, 3), dtype=jt.float32)
-        i, j, k, l, f0, f1, f2, c0, c1, c2 = self._kinematics(x)
+        f_t, cof_t = self._kinematics(x)
         mu, lam = float(self.mu), float(self.lam)
-        pressure = (lam * (vec_dot(f0, c0) - 1.0 - mu / lam)).unsqueeze(-1)
-        stress = jt.stack((mu * f0 + pressure * c0, mu * f1 + pressure * c1, mu * f2 + pressure * c2), dim=-1)
-        h = self._volume.reshape(-1, 1, 1) * jt.matmul(stress, self._dm_inv.transpose(0, 2, 1))
-        gj, gk, gl = h[:, :, 0], h[:, :, 1], h[:, :, 2]
-        return (
-            scatter_add_vec3(i, -gj - gk - gl, n_verts)
-            + scatter_add_vec3(j, gj, n_verts)
-            + scatter_add_vec3(k, gk, n_verts)
-            + scatter_add_vec3(l, gl, n_verts)
-        )
+        pressure = (lam * (vec_dot(f_t[:, 0], cof_t[:, 0]) - 1.0 - mu / lam)).reshape(-1, 1, 1)
+        stress_t = mu * f_t + pressure * cof_t  # (T, c, r)
+        # h_t[t, k, r] = sum_c vol_dm_inv[t, k, c] * stress_t[t, c, r]
+        h_t = (self._vol_dm_inv.unsqueeze(3) * stress_t.unsqueeze(1)).sum(dim=2)  # (T, 3, 3) = (gj, gk, gl)
+        gi = -h_t.sum(dim=1, keepdims=True)  # (T, 1, 3)
+        per_tet = jt.concat((gi, h_t), dim=1)  # (T, 4, 3)
+        return self._scatter.scatter_add_vec3(per_tet)
 
     def _tet_val(self, x: jt.Var) -> jt.Var:
         if int(self._tets.shape[0]) == 0:
             return jt.zeros((1,), dtype=jt.float32)[0]
-        _, _, _, _, f0, f1, f2, c0, _, _ = self._kinematics(x)
+        f_t, cof_t = self._kinematics(x)
         mu, lam = float(self.mu), float(self.lam)
-        stretch = vec_dot(f0, c0) - 1.0 - mu / lam
-        invariant = vec_dot(f0, f0) + vec_dot(f1, f1) + vec_dot(f2, f2)
+        stretch = vec_dot(f_t[:, 0], cof_t[:, 0]) - 1.0 - mu / lam
+        invariant = (f_t * f_t).sum(dims=(1, 2))
         density = 0.5 * mu * (invariant - 3.0) + 0.5 * lam * stretch * stretch - 0.5 * mu * mu / lam
         return (self._volume * density).sum()
 

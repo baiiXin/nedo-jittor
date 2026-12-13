@@ -48,6 +48,36 @@ pip install pyvista imageio imageio-ffmpeg
 
 > **Note for CUDA 12 without cuDNN**: NeDO contains no convolution layers. If your CUDA toolkit does not include cuDNN headers, set `export conv_opt=1` before running on GPU.
 
+### Huawei Ascend NPU (Ascend 910B2 64 GB, CANN 8.2.RC1, Jittor 1.3.11 ACL)
+
+On a Huawei Ascend 910B host with CANN 8.0+ / 8.2.RC1 and `jittor>=1.3.11`, source CANN and run the idempotent one-command compatibility patch before your first run (fixes `acl_compiler.py` identity checks & `getitem_acl` fallback recursion, `stack_op.py` negative `dim`, and `where_op.py` scalar broadcast):
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python scripts/patch_jittor_acl.py
+python benchmark_hardware.py --device acl
+```
+
+Then run inference or training with `--device acl` (or `--device npu` / `--device auto`):
+
+```bash
+python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat --device acl
+python train.py --config train.yaml --output outputs/train_acl --device acl
+```
+
+#### Ascend 910B2 Optimization Summary (`opt/ascend` vs. `main`)
+
+| Benchmark / Scene | `main` Baseline | `opt/ascend` | Speedup | Parity / Notes |
+| --- | ---: | ---: | ---: | --- |
+| `benchmark_hardware.py` (`tet_infer`, 160V) | `749.6 ms/step` (`p99=1.0487`) | **`583.2 ms/step`** (`p99=1.0250`) | **1.29×** | Fixed HF32 3×3 matmul & `predict` 2× gravity; **0 CPU fallbacks** |
+| `benchmark_hardware.py` (`cloth_body_infer`, 576V) | `4,445.5 ms/step` (`p99=2.1330`) | **`1,152.3 ms/step`** (`p99=1.0000`) | **3.86×** | Fixed 1D `amax` & `predict` aliasing; **0 ACLNN errors** |
+| `beam-mass-ratio` (153V, 15 iters) | `327.8 ms/step` | **`240.4 ms/step`** | **1.36×** | Full 240/240 rollout: `58.4 s`, `edge_p99=1.0222` (exact) |
+| `teapot-flat` (1,510V, 5 iters) | `125.7 ms/step` | **`81.6 ms/step`** | **1.54×** | Full 480/480 rollout: `41.0 s`, `bad=0.0` (faster than Xeon CPU `49.3 s`) |
+| `twist` (2,500V, 10 iters, DAT) | `687.8 ms/step` | **`501.0 ms/step`** | **1.37×** | `bad=0.0`, `depth=0.00 mm` |
+| `sphere` (13,005V, 15 iters, DAT) | `3,533.9 ms/step` (warmup `31.0 s`) | **`2,913.2 ms/step`** (warmup `6.2 s`) | **1.21×** (warmup **5.0×**) | `bad=0.0`, `depth=0.00 mm` |
+| `rumba` (15,656V, 5 iters, DAT) | `12,508.7 ms/step` (warmup `35.9 s`) | **`5,528.4 ms/step`** (warmup `6.1 s`) | **2.26×** (warmup **5.9×**) | `bad=0.0`, `depth=0.00 mm` |
+| Real `train.py --device acl` (`bs=2` / `bs=8`) | Crashes in backward (CPU/NPU fusion) | **`332.2 ms/step`** (`bs=2` + resume) / **`609.6 ms/step`** (`bs=8`, 28k verts) | Unblocked | `30/30` steps accepted, **0 CPU fallbacks** |
+
 ---
 
 ## Usage (`--device auto | cuda | cpu`)

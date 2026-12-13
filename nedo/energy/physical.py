@@ -6,7 +6,19 @@ import numpy as np
 from ..collision.body import triangle_closest_point
 from ..collision.separators import _closest_edge_edge_st, separation_eps
 from ..config import SolverConfig
-from ..ops import bool_and, bool_not, bool_or, safe_isfinite, scatter_add_vec3, to_numpy, vec_cross, vec_dot, vec_norm, vec_norm_sq
+from ..ops import (
+    StaticGatherScatter,
+    bool_and,
+    bool_not,
+    bool_or,
+    safe_isfinite,
+    scatter_add_vec3,
+    to_numpy,
+    vec_cross,
+    vec_dot,
+    vec_norm,
+    vec_norm_sq,
+)
 from .contact import contact_potential, friction_work
 
 TERM_NAMES = (
@@ -81,17 +93,29 @@ def _stretching_terms(
     x: jt.Var, faces: jt.Var, dm: jt.Var, area: jt.Var,
     mu: float, bulk: float, slope: float, n_verts: int,
     *, need_value: bool, need_grad: bool,
+    face_scatter: StaticGatherScatter | None = None,
+    dm_cols: tuple[jt.Var, jt.Var, jt.Var, jt.Var] | None = None,
+    face_cols: tuple[jt.Var, jt.Var, jt.Var] | None = None,
 ):
     if int(faces.shape[0]) == 0:
         val = jt.zeros((1,), dtype=jt.float32)[0] if need_value else None
         grad = jt.zeros((n_verts, 3), dtype=jt.float32) if need_grad else None
         return val, grad
 
-    fi, fj, fk = faces[:, 0], faces[:, 1], faces[:, 2]
-    a = x[fj] - x[fi]
-    b = x[fk] - x[fi]
-    dm00, dm01 = dm[:, 0, 0:1], dm[:, 0, 1:2]
-    dm10, dm11 = dm[:, 1, 0:1], dm[:, 1, 1:2]
+    if face_cols is not None:
+        fi, fj, fk = face_cols
+        xi = x[fi]
+        a = x[fj] - xi
+        b = x[fk] - xi
+    else:
+        xf = x[faces]  # (F, 3, 3)
+        a = xf[:, 1] - xf[:, 0]
+        b = xf[:, 2] - xf[:, 0]
+    if dm_cols is not None:
+        dm00, dm01, dm10, dm11 = dm_cols
+    else:
+        dm00, dm01 = dm[:, 0, 0:1], dm[:, 0, 1:2]
+        dm10, dm11 = dm[:, 1, 0:1], dm[:, 1, 1:2]
 
     f0 = a * dm00 + b * dm10
     f1 = a * dm01 + b * dm11
@@ -112,37 +136,49 @@ def _stretching_terms(
         deriv = jt.where(below, slope, (bulk * (ratio - 1.0) - mu) / (2.0 * ratio))
         d2 = (2.0 * deriv).unsqueeze(-1)
         area_u = area.unsqueeze(-1)
-        p0 = area_u * (mu * f0 + d2 * vec_cross(f1, cross))
-        p1 = area_u * (mu * f1 + d2 * vec_cross(cross, f0))
+        c_pair = vec_cross(jt.stack((f1, cross), dim=1), jt.stack((cross, f0), dim=1))
+        p0 = area_u * (mu * f0 + d2 * c_pair[:, 0])
+        p1 = area_u * (mu * f1 + d2 * c_pair[:, 1])
         g1 = p0 * dm00 + p1 * dm01
         g2 = p0 * dm10 + p1 * dm11
-        grad = (
-            scatter_add_vec3(fi, -g1 - g2, n_verts)
-            + scatter_add_vec3(fj, g1, n_verts)
-            + scatter_add_vec3(fk, g2, n_verts)
-        )
+        if face_scatter is not None:
+            grad = face_scatter.scatter_add_vec3(jt.stack((-g1 - g2, g1, g2), dim=1))
+        else:
+            fi, fj, fk = faces[:, 0], faces[:, 1], faces[:, 2]
+            grad = (
+                scatter_add_vec3(fi, -g1 - g2, n_verts)
+                + scatter_add_vec3(fj, g1, n_verts)
+                + scatter_add_vec3(fk, g2, n_verts)
+            )
     return val, grad
 
 
 def _bending_terms(
     x: jt.Var, hinges: jt.Var, weight: jt.Var, n_verts: int,
     *, need_value: bool, need_grad: bool,
+    hinge_scatter: StaticGatherScatter | None = None,
+    hinge_cols: tuple[jt.Var, jt.Var, jt.Var, jt.Var] | None = None,
 ):
     if int(hinges.shape[0]) == 0:
         val = jt.zeros((1,), dtype=jt.float32)[0] if need_value else None
         grad = jt.zeros((n_verts, 3), dtype=jt.float32) if need_grad else None
         return val, grad
 
-    hi, hj, hk, hl = hinges[:, 0], hinges[:, 1], hinges[:, 2], hinges[:, 3]
-    x0, x1, x2, x3 = x[hi], x[hj], x[hk], x[hl]
-    a, b, c, d = x2 - x0, x3 - x0, x3 - x1, x2 - x1
-    first, second, edge = vec_cross(a, b), vec_cross(c, d), x3 - x2
-    al, bl, el = vec_norm(first), vec_norm(second), vec_norm(edge)
-    valid = bool_and(al >= 1.0e-6, bl >= 1.0e-6, el >= 1.0e-6)
+    if hinge_cols is not None:
+        hi, hj, hk, hl = hinge_cols
+        x0, x1, x2, x3 = x[hi], x[hj], x[hk], x[hl]
+    else:
+        xh = x[hinges]  # (H, 4, 3)
+        x0, x1, x2, x3 = xh[:, 0], xh[:, 1], xh[:, 2], xh[:, 3]
+    a, b, c, d, edge = x2 - x0, x3 - x0, x3 - x1, x2 - x1, x3 - x2
+    fs_cross = vec_cross(jt.stack((a, c), dim=1), jt.stack((b, d), dim=1))
+    first, second = fs_cross[:, 0], fs_cross[:, 1]
+    norms3 = vec_norm(jt.stack((first, second, edge), dim=1))  # (H, 3)
+    al, bl, el = norms3[:, 0], norms3[:, 1], norms3[:, 2]
+    valid = (norms3 >= 1.0e-6).int32().sum(dim=1) == 3
 
-    safe_al = jt.where(valid, al, 1.0)
-    safe_bl = jt.where(valid, bl, 1.0)
-    safe_el = jt.where(valid, el, 1.0)
+    safe_norms = jt.where(valid.unsqueeze(-1), norms3, 1.0)
+    safe_al, safe_bl, safe_el = safe_norms[:, 0], safe_norms[:, 1], safe_norms[:, 2]
     n1 = first / safe_al.unsqueeze(-1)
     n2 = second / safe_bl.unsqueeze(-1)
     tangent = edge / safe_el.unsqueeze(-1)
@@ -161,24 +197,27 @@ def _bending_terms(
         scale = jt.where(valid, weight * angle / denom, 0.0)
         dc = (-sine * scale).unsqueeze(-1)
         ds = (cosine * scale).unsqueeze(-1)
-        g1 = _normal_derivative(n1, safe_al, dc * n2 + ds * vec_cross(n2, tangent))
-        g2 = _normal_derivative(n2, safe_bl, dc * n1 + ds * vec_cross(tangent, n1))
+        tc = vec_cross(jt.stack((n2, tangent), dim=1), jt.stack((tangent, n1), dim=1))
+        g1 = _normal_derivative(n1, safe_al, dc * n2 + ds * tc[:, 0])
+        g2 = _normal_derivative(n2, safe_bl, dc * n1 + ds * tc[:, 1])
         ge = _normal_derivative(tangent, safe_el, ds * cross)
-        ga = vec_cross(b, g1)
-        gb = vec_cross(g1, a)
-        gc = vec_cross(d, g2)
-        gd = vec_cross(g2, c)
-        mask3 = valid.unsqueeze(-1)
-        gi = jt.where(mask3, -ga - gb, 0.0)
-        gj = jt.where(mask3, -gc - gd, 0.0)
-        gk = jt.where(mask3, ga + gd - ge, 0.0)
-        gl = jt.where(mask3, gb + gc + ge, 0.0)
-        grad = (
-            scatter_add_vec3(hi, gi, n_verts)
-            + scatter_add_vec3(hj, gj, n_verts)
-            + scatter_add_vec3(hk, gk, n_verts)
-            + scatter_add_vec3(hl, gl, n_verts)
+        g4 = vec_cross(
+            jt.stack((b, g1, d, g2), dim=1),
+            jt.stack((g1, a, g2, c), dim=1),
         )
+        ga, gb, gc, gd = g4[:, 0], g4[:, 1], g4[:, 2], g4[:, 3]
+        per_hinge = jt.stack((-ga - gb, -gc - gd, ga + gd - ge, gb + gc + ge), dim=1)
+        per_hinge = jt.where(valid.reshape(-1, 1, 1), per_hinge, 0.0)
+        if hinge_scatter is not None:
+            grad = hinge_scatter.scatter_add_vec3(per_hinge)
+        else:
+            hi, hj, hk, hl = hinges[:, 0], hinges[:, 1], hinges[:, 2], hinges[:, 3]
+            grad = (
+                scatter_add_vec3(hi, per_hinge[:, 0], n_verts)
+                + scatter_add_vec3(hj, per_hinge[:, 1], n_verts)
+                + scatter_add_vec3(hk, per_hinge[:, 2], n_verts)
+                + scatter_add_vec3(hl, per_hinge[:, 3], n_verts)
+            )
     return val, grad
 
 
@@ -244,11 +283,10 @@ def _cloth_contact_terms(
     def _accumulate_pairs(ids_list, w_list, sep):
         nonlocal vc, vf, gc, gf
         dist = vec_norm(sep)
-        # Preserve non-finite distances so training stability check detects NaN/Inf
+        # Preserve non-finite distances so training stability check detects NaN/Inf (zero host sync)
         finite = safe_isfinite(dist)
         in_range = bool_and(finite, dist < radius)
-        nonfinite_count = int(bool_not(finite).sum().item())
-        if nonfinite_count > 0 and need_value:
+        if need_value:
             vc = vc + jt.where(bool_not(finite), dist, 0.0).sum()
         a_idx = jt.where(in_range)[0]
         if int(a_idx.numel()) == 0:
@@ -272,61 +310,73 @@ def _cloth_contact_terms(
             vf = vf + work_a.sum()
         if need_grad:
             c_force = -load_a.unsqueeze(-1) * norm_a
+            all_ids = jt.concat(ids_a, dim=0)
+            all_w = jt.concat(w_a, dim=0).unsqueeze(-1)
             if split_grads:
-                for cid, cw in zip(ids_a, w_a):
-                    cw_u = cw.unsqueeze(-1)
-                    gc = gc + scatter_add_vec3(cid, cw_u * c_force, n_verts)
-                    gf = gf + scatter_add_vec3(cid, cw_u * slip_g_a, n_verts)
+                gc = gc + scatter_add_vec3(all_ids, all_w * jt.concat([c_force] * len(ids_a), dim=0), n_verts)
+                gf = gf + scatter_add_vec3(all_ids, all_w * jt.concat([slip_g_a] * len(ids_a), dim=0), n_verts)
             else:
                 tot_force = c_force + slip_g_a
-                for cid, cw in zip(ids_a, w_a):
-                    gc = gc + scatter_add_vec3(cid, cw.unsqueeze(-1) * tot_force, n_verts)
+                gc = gc + scatter_add_vec3(all_ids, all_w * jt.concat([tot_force] * len(ids_a), dim=0), n_verts)
 
-    # VT pairs
     n_vt = int(cloth_pairs.vertex_ids.numel())
+    n_ee = int(cloth_pairs.edge_a.numel())
+    if n_vt == 0 and n_ee == 0:
+        return vc, vf, gc, gf
+
+    # Conservative scalar AABB cutoff (strictly >= per-pair cutoff; avoids O(N_pairs) abs/max)
+    max_coord = jt.maximum(1.0, jt.abs(x).max())
+    cutoff = radius + 40.0 * separation_eps(max_coord)
+    cutoff_sq = cutoff * cutoff
+
+    # VT pairs: compute per-face AABBs once on F faces instead of N_vt pairs
     if n_vt > 0:
         v_ids = cloth_pairs.vertex_ids
         f_ids = cloth_pairs.face_ids
-        i0 = v_ids
-        i1, i2, i3 = faces[f_ids, 0], faces[f_ids, 1], faces[f_ids, 2]
-        p, a, b, c = x[i0], x[i1], x[i2], x[i3]
-        lo = jt.minimum(a, jt.minimum(b, c))
-        hi = jt.maximum(a, jt.maximum(b, c))
-        mag = jt.maximum(1.0, jt.maximum(jt.abs(p).max(dim=-1), jt.maximum(jt.abs(lo).max(dim=-1), jt.abs(hi).max(dim=-1))))
-        cutoff = radius + 40.0 * separation_eps(mag)
-        gap_box = jt.maximum(jt.maximum(lo - p, p - hi), 0.0)
-        gap_d2 = vec_norm_sq(gap_box)
-        ok = bool_or(gap_d2 <= cutoff * cutoff, bool_not(safe_isfinite(gap_d2)))
+        f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+        fa_p, fb_p, fc_p = x[f0], x[f1], x[f2]
+        f_lo = jt.minimum(fa_p, jt.minimum(fb_p, fc_p))
+        f_hi = jt.maximum(fa_p, jt.maximum(fb_p, fc_p))
+        vp = x[v_ids]
+        f_lo_x, f_lo_y, f_lo_z = f_lo[:, 0], f_lo[:, 1], f_lo[:, 2]
+        f_hi_x, f_hi_y, f_hi_z = f_hi[:, 0], f_hi[:, 1], f_hi[:, 2]
+        dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_ids] - vp[:, 0], vp[:, 0] - f_hi_x[f_ids]))
+        dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_ids] - vp[:, 1], vp[:, 1] - f_hi_y[f_ids]))
+        dz = jt.maximum(0.0, jt.maximum(f_lo_z[f_ids] - vp[:, 2], vp[:, 2] - f_hi_z[f_ids]))
+        gap_d2 = dx * dx + dy * dy + dz * dz
+        ok = bool_or(gap_d2 <= cutoff_sq, bool_not(safe_isfinite(gap_d2)))
         keep = jt.where(ok)[0]
         if int(keep.numel()) > 0:
-            i0, i1, i2, i3 = i0[keep], i1[keep], i2[keep], i3[keep]
-            p, a, b, c = p[keep], a[keep], b[keep], c[keep]
+            i0 = v_ids[keep]
+            fk = f_ids[keep]
+            i1, i2, i3 = f0[fk], f1[fk], f2[fk]
+            p, a, b, c = vp[keep], fa_p[fk], fb_p[fk], fc_p[fk]
             closest, bary = triangle_closest_point(a, b, c, p)
             sep = p - closest
             ones = jt.ones((int(keep.numel()),), dtype=jt.float32)
             _accumulate_pairs([i0, i1, i2, i3], [ones, -bary[:, 0], -bary[:, 1], -bary[:, 2]], sep)
 
-    # EE pairs
-    n_ee = int(cloth_pairs.edge_a.numel())
+    # EE pairs: compute per-edge AABBs once on E edges instead of N_ee pairs
     if n_ee > 0:
         ea = cloth_pairs.edge_a
         eb = cloth_pairs.edge_b
-        i0, i1 = edges[ea, 0], edges[ea, 1]
-        i2, i3 = edges[eb, 0], edges[eb, 1]
-        a, b, c, d = x[i0], x[i1], x[i2], x[i3]
-        lo1, hi1 = jt.minimum(a, b), jt.maximum(a, b)
-        lo2, hi2 = jt.minimum(c, d), jt.maximum(c, d)
-        mag1 = jt.maximum(jt.abs(lo1).max(dim=-1), jt.abs(hi1).max(dim=-1))
-        mag2 = jt.maximum(jt.abs(lo2).max(dim=-1), jt.abs(hi2).max(dim=-1))
-        mag = jt.maximum(1.0, jt.maximum(mag1, mag2))
-        cutoff = radius + 40.0 * separation_eps(mag)
-        gap_box = jt.maximum(jt.maximum(lo1 - hi2, lo2 - hi1), 0.0)
-        gap_d2 = vec_norm_sq(gap_box)
-        ok = bool_or(gap_d2 <= cutoff * cutoff, bool_not(safe_isfinite(gap_d2)))
+        e0, e1 = edges[:, 0], edges[:, 1]
+        ea_p, eb_p = x[e0], x[e1]
+        e_lo = jt.minimum(ea_p, eb_p)
+        e_hi = jt.maximum(ea_p, eb_p)
+        e_lo_x, e_lo_y, e_lo_z = e_lo[:, 0], e_lo[:, 1], e_lo[:, 2]
+        e_hi_x, e_hi_y, e_hi_z = e_hi[:, 0], e_hi[:, 1], e_hi[:, 2]
+        dx = jt.maximum(0.0, jt.maximum(e_lo_x[ea] - e_hi_x[eb], e_lo_x[eb] - e_hi_x[ea]))
+        dy = jt.maximum(0.0, jt.maximum(e_lo_y[ea] - e_hi_y[eb], e_lo_y[eb] - e_hi_y[ea]))
+        dz = jt.maximum(0.0, jt.maximum(e_lo_z[ea] - e_hi_z[eb], e_lo_z[eb] - e_hi_z[ea]))
+        gap_d2 = dx * dx + dy * dy + dz * dz
+        ok = bool_or(gap_d2 <= cutoff_sq, bool_not(safe_isfinite(gap_d2)))
         keep = jt.where(ok)[0]
         if int(keep.numel()) > 0:
-            i0, i1, i2, i3 = i0[keep], i1[keep], i2[keep], i3[keep]
-            a, b, c, d = a[keep], b[keep], c[keep], d[keep]
+            eak, ebk = ea[keep], eb[keep]
+            i0, i1 = e0[eak], e1[eak]
+            i2, i3 = e0[ebk], e1[ebk]
+            a, b, c, d = ea_p[eak], eb_p[eak], ea_p[ebk], eb_p[ebk]
             s, t = _closest_edge_edge_st(a, b, c, d, edge_eps)
             sep = (a + s.unsqueeze(-1) * (b - a)) - (c + t.unsqueeze(-1) * (d - c))
             _accumulate_pairs([i0, i1, i2, i3], [1.0 - s, s, t - 1.0, -t], sep)
@@ -344,6 +394,37 @@ class Energy:
         self.faces_i32 = model.faces.int32()
         self.hinges_i32 = model.bending_indices.int32()
         self.edges_i32 = model.edges.int32()
+        n_verts = len(model.rest)
+        zeros = jt.zeros((n_verts,), dtype=jt.float32)
+        self._gravity_vec = jt.stack((zeros, float(model.config.gravity) * model.vertex_mass, zeros), dim=-1)
+        if self.has_cloth_elasticity:
+            self._face_scatter = StaticGatherScatter(to_numpy(model.faces), n_verts)
+            self._hinge_scatter = StaticGatherScatter(to_numpy(model.bending_indices), n_verts)
+            if int(self.faces_i32.shape[0]) > 0:
+                dm = model.dm_inverse
+                self._dm_cols = (
+                    dm[:, 0, 0:1].clone(), dm[:, 0, 1:2].clone(),
+                    dm[:, 1, 0:1].clone(), dm[:, 1, 1:2].clone(),
+                )
+                self._face_cols = (
+                    self.faces_i32[:, 0].clone(), self.faces_i32[:, 1].clone(), self.faces_i32[:, 2].clone(),
+                )
+            else:
+                self._dm_cols = None
+                self._face_cols = None
+            if int(self.hinges_i32.shape[0]) > 0:
+                self._hinge_cols = (
+                    self.hinges_i32[:, 0].clone(), self.hinges_i32[:, 1].clone(),
+                    self.hinges_i32[:, 2].clone(), self.hinges_i32[:, 3].clone(),
+                )
+            else:
+                self._hinge_cols = None
+        else:
+            self._face_scatter = None
+            self._hinge_scatter = None
+            self._dm_cols = None
+            self._face_cols = None
+            self._hinge_cols = None
 
     def _params(self, body_stiffness, cloth_stiffness):
         config = self.model.config
@@ -370,12 +451,8 @@ class Energy:
         disp = candidate - inertial
 
         v_in = (0.5 * inv_dt2 * mass * vec_norm_sq(disp)).sum()
-        g_tot = (inv_dt2 * mass).unsqueeze(-1) * disp
+        g_tot = (inv_dt2 * mass).unsqueeze(-1) * disp + self._gravity_vec
         v_gr = (float(config.gravity) * mass * candidate[:, 1]).sum()
-        g_tot = g_tot + jt.stack(
-            (jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)),
-            dim=-1,
-        )
 
         v_bc, v_bf, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
@@ -390,10 +467,11 @@ class Energy:
             v_st, g_st = _stretching_terms(
                 candidate, self.faces_i32, self.model.dm_inverse, self.model.face_area,
                 float(material.tri_ke), bulk, slope, n_verts, need_value=True, need_grad=True,
+                face_scatter=self._face_scatter, dm_cols=self._dm_cols, face_cols=self._face_cols,
             )
             v_be, g_be = _bending_terms(
                 candidate, self.hinges_i32, self.model.bending_weight, n_verts,
-                need_value=True, need_grad=True,
+                need_value=True, need_grad=True, hinge_scatter=self._hinge_scatter, hinge_cols=self._hinge_cols,
             )
             g_tot = g_tot + g_st + g_be
 
@@ -423,10 +501,7 @@ class Energy:
         v_in = (0.5 * inv_dt2 * mass * vec_norm_sq(disp)).sum()
         v_gr = (float(config.gravity) * mass * candidate[:, 1]).sum()
         g_in = (inv_dt2 * mass).unsqueeze(-1) * disp if differentiate else None
-        g_gr = (
-            jt.stack((jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)), dim=-1)
-            if differentiate else None
-        )
+        g_gr = self._gravity_vec if differentiate else None
 
         v_bc, v_bf, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
@@ -438,10 +513,11 @@ class Energy:
             v_st, g_st = _stretching_terms(
                 candidate, self.faces_i32, self.model.dm_inverse, self.model.face_area,
                 float(material.tri_ke), bulk, slope, n_verts, need_value=True, need_grad=differentiate,
+                face_scatter=self._face_scatter, dm_cols=self._dm_cols, face_cols=self._face_cols,
             )
             v_be, g_be = _bending_terms(
                 candidate, self.hinges_i32, self.model.bending_weight, n_verts,
-                need_value=True, need_grad=differentiate,
+                need_value=True, need_grad=differentiate, hinge_scatter=self._hinge_scatter, hinge_cols=self._hinge_cols,
             )
         else:
             v_st = jt.zeros((1,), dtype=jt.float32)[0]
@@ -476,11 +552,7 @@ class Energy:
         inv_dt2 = 1.0 / (dt * dt)
         mass = self.model.vertex_mass
 
-        g_tot = (inv_dt2 * mass).unsqueeze(-1) * (candidate - inertial)
-        g_tot = g_tot + jt.stack(
-            (jt.zeros((n_verts,), dtype=jt.float32), float(config.gravity) * mass, jt.zeros((n_verts,), dtype=jt.float32)),
-            dim=-1,
-        )
+        g_tot = (inv_dt2 * mass).unsqueeze(-1) * (candidate - inertial) + self._gravity_vec
 
         _, _, g_bc, g_bf = _body_contact_terms(
             candidate, current, body_contact,
@@ -493,10 +565,11 @@ class Energy:
             _, g_st = _stretching_terms(
                 candidate, self.faces_i32, self.model.dm_inverse, self.model.face_area,
                 float(material.tri_ke), bulk, slope, n_verts, need_value=False, need_grad=True,
+                face_scatter=self._face_scatter, dm_cols=self._dm_cols, face_cols=self._face_cols,
             )
             _, g_be = _bending_terms(
                 candidate, self.hinges_i32, self.model.bending_weight, n_verts,
-                need_value=False, need_grad=True,
+                need_value=False, need_grad=True, hinge_scatter=self._hinge_scatter, hinge_cols=self._hinge_cols,
             )
             g_tot = g_tot + g_st + g_be
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 import jittor as jt
 import numpy as np
 
-from ..ops import as_var, bool_and, to_numpy
+from ..ops import as_var, bool_and, safe_any, to_numpy
 from ..state import ContactPairs, ContactSnapshot
 from .dat import DAT
 from .hash import Detector, query_bipartite
@@ -259,7 +259,7 @@ class BodyDAT:
             body_out = jt.where(self.body_surface.unsqueeze(-1), body_out, body_proposal)
             positions = self.pack(cloth_out, body_out)
             refresh = int(result.needs_refresh[0].item())
-            moved = bool((body_out != body).any().item())
+            moved = bool(safe_any(body_out != body).item())
         else:
             arr = to_numpy(result.needs_refresh)
             refresh = int(arr[0])

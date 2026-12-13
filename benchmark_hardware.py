@@ -29,6 +29,7 @@ from nedo.nn.network import LearnedOptimizer
 from nedo.ops import (
     as_var,
     bool_and,
+    safe_all,
     safe_isfinite,
     safe_searchsorted,
     scatter_add_vec3,
@@ -329,7 +330,7 @@ def _bench_train_step(steps: int = 6) -> dict:
         loss = _TotalEnergy.apply(proposal, val.reshape(1), pg, node_ids).sum()
         grads = jt.grad(loss, params)
         jt.sync(grads)
-        assert all(bool(safe_isfinite(g).all().item()) for g in grads), "non-finite training grad!"
+        assert all(bool(safe_all(safe_isfinite(g)).item()) for g in grads), "non-finite training grad!"
         muon.step_with_grads([grads[i] for i in m_idx])
         adamw.step_with_grads([grads[i] for i in a_idx])
         jt.sync_all()

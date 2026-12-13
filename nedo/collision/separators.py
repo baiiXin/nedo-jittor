@@ -116,20 +116,34 @@ def vt_separator(v: jt.Var, a: jt.Var, b: jt.Var, c: jt.Var, eps: jt.Var):
     best_support = jt.where(valid.unsqueeze(-1), best_support, a)
     best_gap = jt.where(valid, best_gap, jt.zeros_like(best_gap))
 
-    # Fallback axes for pairs not yet certified with >= 2*eps
-    face_n = _feature_cross(b - a, c - a)
+    # Compact to only pairs not yet certified with >= 2*eps before testing fallback axes
+    rem = jt.where(bool_not(done))[0]
+    if int(rem.numel()) == 0:
+        return best_n, best_support, best_gap
+
+    vr, ar, br, cr = v[rem], a[rem], b[rem], c[rem]
+    r_n, r_sup, r_gap = best_n[rem], best_support[rem], best_gap[rem]
+    pv_r = [vr]
+    tri_r = [ar, br, cr]
+    face_n = _feature_cross(br - ar, cr - ar)
     axes = (
         face_n,
-        vec_cross(face_n, b - a),
-        vec_cross(face_n, c - a),
-        vec_cross(face_n, c - b),
+        vec_cross(face_n, br - ar),
+        vec_cross(face_n, cr - ar),
+        vec_cross(face_n, cr - br),
     )
     for axis in axes:
-        val, n, sup, gap = _certify_unoriented(axis, pv, tri)
-        take = bool_and(bool_not(done), val, gap > best_gap)
-        best_n = jt.where(take.unsqueeze(-1), n, best_n)
-        best_support = jt.where(take.unsqueeze(-1), sup, best_support)
-        best_gap = jt.where(take, gap, best_gap)
+        val, n, sup, gap = _certify_unoriented(axis, pv_r, tri_r)
+        take = bool_and(val, gap > r_gap)
+        r_n = jt.where(take.unsqueeze(-1), n, r_n)
+        r_sup = jt.where(take.unsqueeze(-1), sup, r_sup)
+        r_gap = jt.where(take, gap, r_gap)
+    best_n = best_n.clone()
+    best_support = best_support.clone()
+    best_gap = best_gap.clone()
+    best_n[rem] = r_n
+    best_support[rem] = r_sup
+    best_gap[rem] = r_gap
     return best_n, best_support, best_gap
 
 
@@ -147,34 +161,51 @@ def ee_separator(a0: jt.Var, a1: jt.Var, b0: jt.Var, b1: jt.Var, eps: jt.Var):
     best_support = jt.where(valid.unsqueeze(-1), best_support, b0)
     best_gap = jt.where(valid, best_gap, jt.zeros_like(best_gap))
 
-    da2 = vec_norm_sq(da)
-    db2 = vec_norm_sq(db)
-    cross_axis = _feature_cross(db, da)
+    # Compact to only pairs not yet certified with >= 2*eps before testing 7 fallback axes
+    rem = jt.where(bool_not(done))[0]
+    if int(rem.numel()) == 0:
+        return best_n, best_support, best_gap
+
+    a0r, a1r, b0r, b1r = a0[rem], a1[rem], b0[rem], b1[rem]
+    dar, dbr, ax0r = da[rem], db[rem], axis0[rem]
+    r_n, r_sup, r_gap = best_n[rem], best_support[rem], best_gap[rem]
+    ea_r = [a0r, a1r]
+    eb_r = [b0r, b1r]
+
+    da2 = vec_norm_sq(dar)
+    db2 = vec_norm_sq(dbr)
+    cross_axis = _feature_cross(dbr, dar)
     orth_a = jt.where(
         (da2 > _SMALL_LEN_EPS * _SMALL_LEN_EPS).unsqueeze(-1),
-        axis0 - (vec_dot(axis0, da) / jt.maximum(da2, 1.0e-30)).unsqueeze(-1) * da,
-        jt.zeros_like(axis0),
+        ax0r - (vec_dot(ax0r, dar) / jt.maximum(da2, 1.0e-30)).unsqueeze(-1) * dar,
+        jt.zeros_like(ax0r),
     )
     orth_b = jt.where(
         (db2 > _SMALL_LEN_EPS * _SMALL_LEN_EPS).unsqueeze(-1),
-        axis0 - (vec_dot(axis0, db) / jt.maximum(db2, 1.0e-30)).unsqueeze(-1) * db,
-        jt.zeros_like(axis0),
+        ax0r - (vec_dot(ax0r, dbr) / jt.maximum(db2, 1.0e-30)).unsqueeze(-1) * dbr,
+        jt.zeros_like(ax0r),
     )
     axes = (
         cross_axis,
-        a0 - _closest_on_segment(a0, b0, b1),
-        a1 - _closest_on_segment(a1, b0, b1),
-        _closest_on_segment(b0, a0, a1) - b0,
-        _closest_on_segment(b1, a0, a1) - b1,
+        a0r - _closest_on_segment(a0r, b0r, b1r),
+        a1r - _closest_on_segment(a1r, b0r, b1r),
+        _closest_on_segment(b0r, a0r, a1r) - b0r,
+        _closest_on_segment(b1r, a0r, a1r) - b1r,
         orth_a,
         orth_b,
     )
     for axis in axes:
-        val, n, sup, gap = _certify_unoriented(axis, ea, eb)
-        take = bool_and(bool_not(done), val, gap > best_gap)
-        best_n = jt.where(take.unsqueeze(-1), n, best_n)
-        best_support = jt.where(take.unsqueeze(-1), sup, best_support)
-        best_gap = jt.where(take, gap, best_gap)
+        val, n, sup, gap = _certify_unoriented(axis, ea_r, eb_r)
+        take = bool_and(val, gap > r_gap)
+        r_n = jt.where(take.unsqueeze(-1), n, r_n)
+        r_sup = jt.where(take.unsqueeze(-1), sup, r_sup)
+        r_gap = jt.where(take, gap, r_gap)
+    best_n = best_n.clone()
+    best_support = best_support.clone()
+    best_gap = best_gap.clone()
+    best_n[rem] = r_n
+    best_support[rem] = r_sup
+    best_gap[rem] = r_gap
     return best_n, best_support, best_gap
 
 

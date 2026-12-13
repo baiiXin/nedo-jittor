@@ -2,7 +2,7 @@
 
 import jittor as jt
 
-from ..ops import scatter_add_vec3, vec_norm_sq
+from ..ops import StaticGatherScatter, to_numpy, vec_norm_sq
 
 
 class StitchEnergy:
@@ -15,6 +15,16 @@ class StitchEnergy:
         self.attachment_ids = attachment_ids.int32().clone()
         self.attachment_stiffness = float(attachment_stiffness)
         self.targets = None
+        self._stitch_scatter: StaticGatherScatter | None = None
+        self._attach_scatter: StaticGatherScatter | None = None
+        self._scatter_n_verts: int = -1
+
+    def _ensure_scatters(self, n_verts: int):
+        if self._scatter_n_verts == n_verts:
+            return
+        self._scatter_n_verts = n_verts
+        self._stitch_scatter = StaticGatherScatter(to_numpy(self.indices), n_verts)
+        self._attach_scatter = StaticGatherScatter(to_numpy(self.attachment_ids), n_verts)
 
     def evaluate(self, candidate: jt.Var, *args, **kwargs):
         value, terms = self.base.evaluate(candidate, *args, **kwargs)
@@ -51,18 +61,16 @@ class StitchEnergy:
         if int(self.attachment_ids.numel()) > 0 and self.targets is None:
             raise ValueError("body attachment targets must be set before evaluation")
 
+        self._ensure_scatters(n_verts)
         if int(self.indices.shape[0]) > 0 and self.stiffness != 0.0:
             i, j, k = self.indices[:, 0], self.indices[:, 1], self.indices[:, 2]
             r = self.ratios.unsqueeze(-1)
             gap = (candidate[i] - candidate[j]) - r * (candidate[k] - candidate[j])
             force = self.stiffness * gap
-            gradient = (
-                gradient
-                + scatter_add_vec3(i, force, n_verts)
-                + scatter_add_vec3(j, -(1.0 - r) * force, n_verts)
-                + scatter_add_vec3(k, -r * force, n_verts)
+            gradient = gradient + self._stitch_scatter.scatter_add_vec3(
+                jt.stack((force, -(1.0 - r) * force, -r * force), dim=1)
             )
         if int(self.attachment_ids.numel()) > 0 and self.attachment_stiffness != 0.0:
             gap_a = candidate[self.attachment_ids] - self.targets
-            gradient = gradient + scatter_add_vec3(self.attachment_ids, self.attachment_stiffness * gap_a, n_verts)
+            gradient = gradient + self._attach_scatter.scatter_add_vec3(self.attachment_stiffness * gap_a)
         return gradient

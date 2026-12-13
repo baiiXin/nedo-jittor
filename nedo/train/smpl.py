@@ -214,7 +214,12 @@ def sample_body_and_garment(
                 p_v = lbs["v"][pin_indices]
                 p_shape = lbs["shapedirs"][pin_indices]
                 p_w = lbs["lbs_weights"][pin_indices]
-                p_pose = lbs["posedirs"].reshape(207, -1, 3)[:, pin_indices].reshape(207, -1)
+                p_pose = (
+                    lbs["posedirs"].reshape(207, -1, 3)
+                    .transpose(1, 0, 2)[pin_indices]
+                    .transpose(1, 0, 2)
+                    .reshape(207, -1)
+                )
                 jt.sync([p_v, p_shape, p_w, p_pose])
                 pin_lbs = (p_v, p_shape, p_w, p_pose)
                 garment["_pin_lbs"] = pin_lbs

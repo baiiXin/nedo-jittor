@@ -6,7 +6,19 @@ import jittor as jt
 import numpy as np
 
 from ..config import SolverConfig
-from ..ops import as_var, bool_and, bool_not, safe_searchsorted, to_numpy, vec_cross, vec_dot, vec_norm_sq
+from ..ops import (
+    as_var,
+    bool_and,
+    bool_not,
+    expand_slots,
+    safe_max,
+    safe_searchsorted,
+    scatter_count_1d,
+    to_numpy,
+    vec_cross,
+    vec_dot,
+    vec_norm_sq,
+)
 from ..state import ContactPairs
 
 _GRID_CELLS = 64 ** 3
@@ -14,6 +26,25 @@ _OFFSETS_27_NP = np.array(
     [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)],
     dtype=np.int32,
 )
+# Exact half-space offsets for symmetric self-queries: index 0 is (0,0,0), indices 1..13 are (dx,dy,dz) > (0,0,0)
+_OFFSETS_14_NP = np.array(
+    [(0, 0, 0)]
+    + [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) > (0, 0, 0)],
+    dtype=np.int32,
+)
+_OFFSETS_27_VAR: jt.Var | None = None
+_OFFSETS_14_VAR: jt.Var | None = None
+
+
+def _get_offsets(half_space: bool = False) -> jt.Var:
+    global _OFFSETS_27_VAR, _OFFSETS_14_VAR
+    if half_space:
+        if _OFFSETS_14_VAR is None:
+            _OFFSETS_14_VAR = as_var(_OFFSETS_14_NP, jt.int32)
+        return _OFFSETS_14_VAR
+    if _OFFSETS_27_VAR is None:
+        _OFFSETS_27_VAR = as_var(_OFFSETS_27_NP, jt.int32)
+    return _OFFSETS_27_VAR
 
 
 def _point_segment_sq(p: jt.Var, a: jt.Var, b: jt.Var) -> jt.Var:
@@ -94,9 +125,7 @@ def _build_grid(positions: jt.Var, primitives: jt.Var, radius: float, pair_margi
     kz = jt.floor(centers[:, 2] / cell).int32() & 63
     keys = kx + 64 * ky + 4096 * kz
     order, _ = jt.argsort(keys)
-    counts = jt.ones((n,), dtype=jt.int32).reindex_reduce(
-        "add", [_GRID_CELLS], ["@e0(i0)"], extras=[keys],
-    )
+    counts = scatter_count_1d(keys, _GRID_CELLS)
     ends = jt.cumsum(counts, dim=0)
     starts = ends - counts
     return cell, starts, ends, order.int32(), p_lo, p_hi, pts
@@ -120,12 +149,10 @@ def _apply_filter_keys(src: jt.Var, dst: jt.Var, filter_keys: jt.Var | None, n_c
 def _cap_per_row(src: jt.Var, dst: jt.Var, rows: int, limit: int | None):
     if int(src.numel()) == 0:
         return src, dst, jt.zeros((rows,), dtype=jt.int32)
-    counts = jt.ones((int(src.numel()),), dtype=jt.int32).reindex_reduce(
-        "add", [rows], ["@e0(i0)"], extras=[src],
-    )
+    counts = scatter_count_1d(src, rows)
     if limit is None:
         return src, dst, counts
-    max_c = int(counts.max().item()) if rows > 0 else 0
+    max_c = int(safe_max(counts).item()) if rows > 0 else 0
     if max_c <= limit:
         return src, dst, counts
     order, s_src = jt.argsort(src)
@@ -180,7 +207,7 @@ def _query_vt(
     qx = jt.floor(q_pos[:, 0] / cell).int32()
     qy = jt.floor(q_pos[:, 1] / cell).int32()
     qz = jt.floor(q_pos[:, 2] / cell).int32()
-    offsets = as_var(_OFFSETS_27_NP, jt.int32)
+    offsets = _get_offsets(half_space=False)
     nx = (qx.unsqueeze(1) + offsets[:, 0].unsqueeze(0)) & 63
     ny = (qy.unsqueeze(1) + offsets[:, 1].unsqueeze(0)) & 63
     nz = (qz.unsqueeze(1) + offsets[:, 2].unsqueeze(0)) & 63
@@ -195,33 +222,49 @@ def _query_vt(
     nz_starts = c_starts[nz_slots]
     nz_counts = c_counts[nz_slots]
     nz_rows = (nz_slots // 27).int32()
-    nz_counts_np = to_numpy(nz_counts)
 
     r_sq = float(radius) * float(radius)
-    budget = 2_000_000 if jt.flags.use_cuda else 500_000
+    budget = 16_000_000 if jt.flags.use_cuda else 500_000
     f0 = faces[:, 0]
     f1 = faces[:, 1]
     f2 = faces[:, 2]
+    f_lo_x, f_lo_y, f_lo_z = f_lo[:, 0], f_lo[:, 1], f_lo[:, 2]
+    f_hi_x, f_hi_y, f_hi_z = f_hi[:, 0], f_hi[:, 1], f_hi[:, 2]
+    px, py, pz = positions[:, 0], positions[:, 1], positions[:, 2]
     src_parts = []
     dst_parts = []
-    for s0, s1, batch_total in _iter_slot_batches(nz_counts_np, budget):
+
+    cum_all = jt.cumsum(nz_counts, dim=0)
+    total_all = int(cum_all[-1].item())
+    if total_all == 0:
+        return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
+
+    if total_all <= budget:
+        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all)]
+    else:
+        nz_counts_np = to_numpy(nz_counts)
+        batches = [(s0, s1, bt, None) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
+
+    for s0, s1, batch_total, pre_cum in batches:
         if batch_total == 0:
             continue
-        b_starts = nz_starts[s0:s1]
-        b_counts = nz_counts[s0:s1]
-        b_rows = nz_rows[s0:s1]
-        cum = jt.cumsum(b_counts, dim=0)
-        cum0 = jt.concat((jt.zeros((1,), dtype=jt.int32), cum), dim=0)
-        k = jt.arange(0, batch_total, dtype=jt.int32)
-        slot = safe_searchsorted(cum, k, right=True)
-        local = k - cum0[slot]
+        if pre_cum is not None:
+            b_starts, b_rows, b_counts, cum = nz_starts, nz_rows, nz_counts, pre_cum
+        else:
+            b_starts = nz_starts[s0:s1]
+            b_rows = nz_rows[s0:s1]
+            b_counts = nz_counts[s0:s1]
+            cum = jt.cumsum(b_counts, dim=0)
+        slot, local = expand_slots(b_counts, cum, batch_total)
         f_id = order[b_starts[slot] + local]
         v_id = b_rows[slot]
 
-        # Stage 1: AABB cull + shared-vertex + skip_body_body
-        vp = positions[v_id]
-        d_box = jt.maximum(0.0, f_lo[f_id] - vp) + jt.maximum(0.0, vp - f_hi[f_id])
-        mask = vec_norm_sq(d_box) < r_sq
+        # Stage 1: Fused 1D AABB cull + shared-vertex + skip_body_body
+        vpx, vpy, vpz = px[v_id], py[v_id], pz[v_id]
+        dx = jt.maximum(0.0, jt.maximum(f_lo_x[f_id] - vpx, vpx - f_hi_x[f_id]))
+        dy = jt.maximum(0.0, jt.maximum(f_lo_y[f_id] - vpy, vpy - f_hi_y[f_id]))
+        dz = jt.maximum(0.0, jt.maximum(f_lo_z[f_id] - vpz, vpz - f_hi_z[f_id]))
+        mask = (dx * dx + dy * dy + dz * dz) < r_sq
         if check_shared_vertex:
             mask = bool_and(mask, v_id != f0[f_id], v_id != f1[f_id], v_id != f2[f_id])
         if skip_body_body_nv > 0:
@@ -279,7 +322,8 @@ def _query_ee(
     qx = jt.floor(q_centers[:, 0] / cell).int32()
     qy = jt.floor(q_centers[:, 1] / cell).int32()
     qz = jt.floor(q_centers[:, 2] / cell).int32()
-    offsets = as_var(_OFFSETS_27_NP, jt.int32)
+    n_off = 14 if self_query else 27
+    offsets = _get_offsets(half_space=self_query)
     nx = (qx.unsqueeze(1) + offsets[:, 0].unsqueeze(0)) & 63
     ny = (qy.unsqueeze(1) + offsets[:, 1].unsqueeze(0)) & 63
     nz = (qz.unsqueeze(1) + offsets[:, 2].unsqueeze(0)) & 63
@@ -293,35 +337,59 @@ def _query_ee(
 
     nz_starts = c_starts[nz_slots]
     nz_counts = c_counts[nz_slots]
-    nz_rows = (nz_slots // 27).int32()
-    nz_counts_np = to_numpy(nz_counts)
+    nz_rows = (nz_slots // n_off).int32()
+    nz_same_cell = ((nz_slots.int32() - nz_rows * n_off) == 0) if self_query else None
 
     r_sq = float(radius) * float(radius)
-    budget = 2_000_000 if jt.flags.use_cuda else 500_000
+    budget = 16_000_000 if jt.flags.use_cuda else 500_000
     se0, se1 = src_edges[:, 0], src_edges[:, 1]
     de0, de1 = dst_edges[:, 0], dst_edges[:, 1]
+    d_lo_x, d_lo_y, d_lo_z = d_lo[:, 0], d_lo[:, 1], d_lo[:, 2]
+    d_hi_x, d_hi_y, d_hi_z = d_hi[:, 0], d_hi[:, 1], d_hi[:, 2]
+    s_lo_x, s_lo_y, s_lo_z = s_lo[:, 0], s_lo[:, 1], s_lo[:, 2]
+    s_hi_x, s_hi_y, s_hi_z = s_hi[:, 0], s_hi[:, 1], s_hi[:, 2]
     src_parts = []
     dst_parts = []
-    for s0, s1, batch_total in _iter_slot_batches(nz_counts_np, budget):
+
+    cum_all = jt.cumsum(nz_counts, dim=0)
+    total_all = int(cum_all[-1].item())
+    if total_all == 0:
+        return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)
+
+    if total_all <= budget:
+        batches = [(0, int(nz_counts.shape[0]), total_all, cum_all)]
+    else:
+        nz_counts_np = to_numpy(nz_counts)
+        batches = [(s0, s1, bt, None) for s0, s1, bt in _iter_slot_batches(nz_counts_np, budget)]
+
+    for s0, s1, batch_total, pre_cum in batches:
         if batch_total == 0:
             continue
-        b_starts = nz_starts[s0:s1]
-        b_counts = nz_counts[s0:s1]
-        b_rows = nz_rows[s0:s1]
-        cum = jt.cumsum(b_counts, dim=0)
-        cum0 = jt.concat((jt.zeros((1,), dtype=jt.int32), cum), dim=0)
-        k = jt.arange(0, batch_total, dtype=jt.int32)
-        slot = safe_searchsorted(cum, k, right=True)
-        local = k - cum0[slot]
+        if pre_cum is not None:
+            b_starts, b_rows, b_counts, cum = nz_starts, nz_rows, nz_counts, pre_cum
+            b_same = nz_same_cell
+        else:
+            b_starts = nz_starts[s0:s1]
+            b_rows = nz_rows[s0:s1]
+            b_counts = nz_counts[s0:s1]
+            cum = jt.cumsum(b_counts, dim=0)
+            b_same = nz_same_cell[s0:s1] if self_query else None
+        slot, local = expand_slots(b_counts, cum, batch_total)
         eb = order[b_starts[slot] + local]
         ea = b_rows[slot]
 
-        # Stage 1: canonical ordering (self_query), AABB cull, shared-vertex, skip_body_body
-        d_box = jt.maximum(0.0, d_lo[eb] - s_hi[ea]) + jt.maximum(0.0, s_lo[ea] - d_hi[eb])
-        mask = vec_norm_sq(d_box) < r_sq
+        # Stage 1: Fused 1D AABB cull + canonical ordering (self_query) + shared-vertex + skip_body_body
+        dx = jt.maximum(0.0, jt.maximum(d_lo_x[eb] - s_hi_x[ea], s_lo_x[ea] - d_hi_x[eb]))
+        dy = jt.maximum(0.0, jt.maximum(d_lo_y[eb] - s_hi_y[ea], s_lo_y[ea] - d_hi_y[eb]))
+        dz = jt.maximum(0.0, jt.maximum(d_lo_z[eb] - s_hi_z[ea], s_lo_z[ea] - d_hi_z[eb]))
+        mask = (dx * dx + dy * dy + dz * dz) < r_sq
         if self_query:
+            same_c = b_same[slot]
+            # Same-cell offset (0,0,0) visits both (ea,eb) & (eb,ea) -> keep ea < eb.
+            # Positive half-space offsets visit each adjacent cell pair once -> canonicalize (min, max).
+            keep_ord = bool_not(bool_and(same_c, ea >= eb))
             mask = bool_and(
-                mask, ea < eb,
+                mask, keep_ord,
                 se0[ea] != de0[eb], se0[ea] != de1[eb],
                 se1[ea] != de0[eb], se1[ea] != de1[eb],
             )
@@ -339,8 +407,14 @@ def _query_ee(
         keep2 = jt.where(d2 < r_sq)[0]
         if int(keep2.numel()) == 0:
             continue
-        src_parts.append(ea_k[keep2])
-        dst_parts.append(eb_k[keep2])
+        ea_out = ea_k[keep2]
+        eb_out = eb_k[keep2]
+        if self_query:
+            c_min = jt.minimum(ea_out, eb_out)
+            c_max = jt.maximum(ea_out, eb_out)
+            ea_out, eb_out = c_min, c_max
+        src_parts.append(ea_out)
+        dst_parts.append(eb_out)
 
     if not src_parts:
         return empty_i32, empty_i32, jt.zeros((rows,), dtype=jt.int32)

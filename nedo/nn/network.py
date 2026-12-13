@@ -7,7 +7,7 @@ import jittor as jt
 from jittor import nn
 import numpy as np
 
-from ..ops import as_var, to_numpy
+from ..ops import _on_acl, as_var, to_numpy
 from ..state import History
 
 MIN_LOG_SCALE = -20.0
@@ -25,7 +25,7 @@ def soft_clip(value: jt.Var) -> jt.Var:
 def free_rms(value: jt.Var, pinned: jt.Var) -> jt.Var:
     peak = value.abs().max(dims=(1, 2), keepdims=True)
     scaled = value / jt.where(peak > 0, peak, jt.ones_like(peak))
-    count = jt.maximum((jt.logical_not(pinned)).float32().sum() * value.shape[-1], 1.0)
+    count = jt.maximum((1.0 - pinned.float32()).sum() * value.shape[-1], 1.0)
     mean_square = (scaled * scaled).sum(dims=(1, 2), keepdims=True) / count
     tiny = _tiny_for(value)
     return jt.maximum(peak * jt.sqrt(jt.maximum(mean_square, tiny)), tiny)
@@ -33,11 +33,12 @@ def free_rms(value: jt.Var, pinned: jt.Var) -> jt.Var:
 
 def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
     zeros = jt.zeros_like(raw_gradient)
-    return jt.concat((
-        soft_clip(raw_gradient / gradient_rms),
-        soft_clip(jt.where(mask, zeros, history.last_gradient) / gradient_rms),
-        soft_clip(jt.where(mask, zeros, history.last_update) / update_scale),
+    stacked = jt.concat((
+        raw_gradient / gradient_rms,
+        jt.where(mask, zeros, history.last_gradient) / gradient_rms,
+        jt.where(mask, zeros, history.last_update) / update_scale,
     ), dim=-1)
+    return soft_clip(stacked)
 
 
 def node_features(
@@ -51,7 +52,22 @@ def node_features(
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
 
 
-def _segment_reduce(values: jt.Var, op: str, node_ids: jt.Var, num_segments: int) -> jt.Var:
+def _segment_reduce(
+    values: jt.Var, op: str, node_ids: jt.Var, num_segments: int, lengths: jt.Var | None = None,
+) -> jt.Var:
+    if _on_acl():
+        if op == "add":
+            return jt.scatter(
+                jt.zeros((num_segments,), dtype=values.dtype), 0, node_ids.int32(), values, reduce="add",
+            )
+        if op == "maximum" and lengths is not None:
+            sizes = [int(s) for s in to_numpy(lengths)]
+            parts = []
+            off = 0
+            for s in sizes:
+                parts.append(values[off:off + s].reshape(1, -1).max().reshape(1))
+                off += s
+            return jt.concat(parts, dim=0)
     return values.reindex_reduce(op, [num_segments], ["@e0(i0)"], extras=[node_ids])
 
 
@@ -60,15 +76,55 @@ def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
     raw_gradient = jt.where(mask, jt.zeros_like(gradient), gradient.detach())
     tiny = _tiny_for(raw_gradient)
     num_segments = int(lengths.shape[0])
-    peak = _segment_reduce(raw_gradient.abs().max(dim=-1), "maximum", node_ids, num_segments)
+    peak = _segment_reduce(raw_gradient.abs().max(dim=-1), "maximum", node_ids, num_segments, lengths)
     peak_safe = jt.where(peak > 0, peak, jt.ones_like(peak))
     scaled = raw_gradient / peak_safe[node_ids].unsqueeze(-1)
-    free_count = _segment_reduce(jt.logical_not(pinned).cast(raw_gradient.dtype), "add", node_ids, num_segments)
+    free_count = _segment_reduce((1.0 - pinned.cast(raw_gradient.dtype)), "add", node_ids, num_segments, lengths)
     count = jt.maximum(free_count * 3.0, 1.0)
-    mean_square = _segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, num_segments) / count
+    mean_square = _segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, num_segments, lengths) / count
     gradient_rms = jt.maximum(peak * jt.sqrt(jt.maximum(mean_square, tiny)), tiny)[node_ids].unsqueeze(-1)
     update_scale = jt.maximum(jt.exp(history.log_scale), tiny).squeeze(1)[node_ids]
     return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
+
+
+def _build_gather_table_np(
+    sources: np.ndarray, destinations: np.ndarray, num_vertices: int, max_deg_cap: int = 96,
+) -> np.ndarray | None:
+    if num_vertices == 0 or len(destinations) == 0:
+        return None
+    counts = np.bincount(destinations, minlength=num_vertices)
+    max_deg = int(counts.max()) if counts.size else 0
+    if max_deg == 0 or max_deg > max_deg_cap:
+        return None
+    order = np.argsort(destinations, kind="stable")
+    dst_sorted = destinations[order]
+    src_sorted = sources[order]
+    starts = np.zeros(num_vertices, dtype=np.int64)
+    if num_vertices > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+    pos_in_row = np.arange(len(destinations), dtype=np.int64) - starts[dst_sorted]
+    table = np.full((num_vertices, max_deg), num_vertices, dtype=np.int32)
+    table[dst_sorted, pos_in_row] = src_sorted.astype(np.int32)
+    return table
+
+
+class _GatherNeighborMean(jt.Function):
+    """NPU-native forward & backward neighbor mean via padded gather + sum (zero reindex_reduce)."""
+
+    def execute(
+        self, flat: jt.Var, gather_table: jt.Var, inv_degree: jt.Var, transpose_table: jt.Var,
+    ) -> jt.Var:
+        self.transpose_table = transpose_table
+        self.inv_degree = inv_degree
+        zero = jt.zeros((1, int(flat.shape[1])), dtype=flat.dtype)
+        padded = jt.concat((flat, zero), dim=0)
+        return padded[gather_table].sum(dim=1) * inv_degree
+
+    def grad(self, grad_output: jt.Var):
+        scaled = grad_output * self.inv_degree
+        zero = jt.zeros((1, int(scaled.shape[1])), dtype=scaled.dtype)
+        padded = jt.concat((scaled, zero), dim=0)
+        return padded[self.transpose_table].sum(dim=1), None, None, None
 
 
 @dataclass(frozen=True)
@@ -79,6 +135,8 @@ class MeshGraph:
     inv_degree: jt.Var | None = None
     num_vertices: int | None = None
     symmetric: bool = False
+    gather_table: jt.Var | None = None
+    transpose_table: jt.Var | None = None
 
     @classmethod
     def build(cls, edges: jt.Var, vertices: int, *, symmetric: bool = False) -> "MeshGraph":
@@ -90,6 +148,17 @@ class MeshGraph:
         counts = np.bincount(destinations, minlength=vertices).astype(np.int64)
         row_ptr_np = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
         inv_deg_np = (1.0 / np.maximum(counts, 1)).astype(np.float32)[:, None]
+        g_table_np = _build_gather_table_np(sources, destinations, int(vertices))
+        if g_table_np is not None:
+            g_table = as_var(g_table_np, jt.int32)
+            if symmetric:
+                t_table = g_table
+            else:
+                t_table_np = _build_gather_table_np(destinations, sources, int(vertices))
+                t_table = as_var(t_table_np, jt.int32) if t_table_np is not None else None
+        else:
+            g_table = None
+            t_table = None
         return cls(
             neighbors=as_var(neighbors_np, jt.int32),
             row_ptr=as_var(row_ptr_np, jt.int64),
@@ -97,6 +166,8 @@ class MeshGraph:
             inv_degree=as_var(inv_deg_np, jt.float32),
             num_vertices=int(vertices),
             symmetric=symmetric,
+            gather_table=g_table,
+            transpose_table=t_table,
         )
 
     @property
@@ -120,6 +191,9 @@ class MeshGraph:
         v_count = self.vertices
         if int(self.neighbors.numel()) == 0:
             return jt.zeros_like(values)
+        if self.gather_table is not None and self.transpose_table is not None:
+            mean = _GatherNeighborMean.apply(flat, self.gather_table, inv_degree, self.transpose_table)
+            return mean.cast(values.dtype).reshape(values.shape)
         gathered = flat[self.neighbors]
         summed = gathered.reindex_reduce(
             "add", [v_count, int(flat.shape[1])], ["@e0(i0)", "i1"], extras=[dst_ids],
@@ -143,16 +217,17 @@ class NormalizeBackward(jt.Function):
 class NormalizePackedBackward(jt.Function):
     def execute(self, value: jt.Var, lengths: jt.Var, node_ids: jt.Var) -> jt.Var:
         self.num_segments = int(lengths.shape[0])
+        self.lengths = lengths
         self.node_ids = node_ids
         return value
 
     def grad(self, gradient: jt.Var):
         node_ids = self.node_ids
         n_seg = self.num_segments
-        peak = _segment_reduce(gradient.abs().max(dim=-1), "maximum", node_ids, n_seg)
+        peak = _segment_reduce(gradient.abs().max(dim=-1), "maximum", node_ids, n_seg, self.lengths)
         peak_safe = jt.where(peak > 0, peak, jt.ones_like(peak))
         scaled = gradient / peak_safe[node_ids].unsqueeze(-1)
-        norm = jt.sqrt(_segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, n_seg))
+        norm = jt.sqrt(_segment_reduce((scaled * scaled).sum(dim=-1), "add", node_ids, n_seg, self.lengths))
         norm_safe = jt.where(norm > 0, norm, jt.ones_like(norm))
         return scaled / norm_safe[node_ids].unsqueeze(-1), None, None
 
@@ -214,9 +289,16 @@ class LearnedOptimizer(nn.Module):
         hidden, direction = self.encode(features, graph)
         direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
         num_segments = int(lengths.shape[0])
-        pooled = hidden.reindex_reduce(
-            "add", [num_segments, int(hidden.shape[1])], ["@e0(i0)", "i1"], extras=[node_ids],
-        )
+        if _on_acl():
+            idx_h = node_ids.int32().unsqueeze(1).broadcast((int(hidden.shape[0]), int(hidden.shape[1])))
+            pooled = jt.scatter(
+                jt.zeros((num_segments, int(hidden.shape[1])), dtype=hidden.dtype),
+                0, idx_h, hidden, reduce="add",
+            )
+        else:
+            pooled = hidden.reindex_reduce(
+                "add", [num_segments, int(hidden.shape[1])], ["@e0(i0)", "i1"], extras=[node_ids],
+            )
         pooled = pooled / jt.maximum(lengths.float32(), 1.0).unsqueeze(-1)
         controller = NormalizeBackward.apply(self.scale_controller(pooled.unsqueeze(1)))
         log_scale = jt.maximum(
