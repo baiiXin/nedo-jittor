@@ -1,5 +1,3 @@
-"""100% Pure-Jittor coupled cloth-and-body stepper using JointBody DAT (CPU & GPU)."""
-
 import jittor as jt
 import numpy as np
 
@@ -10,7 +8,7 @@ from ..state import History
 
 
 class JointBody:
-    """Coupled cloth-and-body stepper using joint DAT to keep fast-moving colliders intersection-free."""
+    """Coupled cloth-and-body stepper using joint DAT."""
 
     def __init__(self, solver, body: jt.Var, body_faces: jt.Var, config, targets=None):
         self.solver = solver

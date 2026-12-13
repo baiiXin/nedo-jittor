@@ -1,141 +1,121 @@
-# Neural Deformable Optimizer (NeDO) — 100% Pure Jittor
+# Neural Deformable Optimizer (NeDO) — Unified Pure Jittor
 
-A **100% Pure-Jittor**, hardware-agnostic implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) (synced to upstream commit `5f9e94f`).
+A clean, hardware-portable Pure-Jittor implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) (synced to upstream commit `5f9e94f`).
 
-Unlike CUDA-specialized builds that rely on Triton, NVIDIA Warp, or hand-written CUDA/CUB kernels, this repository uses **only standard Jittor meta-operators (`jt.Var`, `reindex_reduce`, `matmul`, `argsort`, `searchsorted`)** plus `numpy` / `scipy` / `PyYAML` / `trimesh`. The exact same codebase executes out of the box on **CPU (`--device cpu`)** and **GPU (`--device cuda`, or any Jittor-supported backend)** with **zero PyTorch, zero Triton, zero Warp, and zero custom CUDA code**.
+This branch (`pure-jittor`) uses **only standard Jittor tensor operators** (`jt.Var`, `matmul`, `argsort`, `searchsorted`, `reindex_reduce`, `scatter`) with **zero PyTorch, zero Triton, zero NVIDIA Warp, and zero hand-written CUDA/C++ kernels**. A single codebase runs across **NVIDIA CUDA GPUs**, **x86_64/ARM64 CPUs**, **Moore Threads MUSA GPUs**, and **Huawei Ascend CANN NPUs**.
 
 **Original Authors:** Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, Anka He Chen† (\* Equal contribution, † Corresponding authors)
 
-[Official Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf)
+[Upstream PyTorch Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf)
 
 ![teaser of neural deformable optimizer](./assets/teaser.jpg)
 
 ---
 
-## Architecture & Portability
+## Branch Layout
 
-| Dimension | Official `zhojyu/nedo` | `nedo-jittor` (CUDA-specialized) | **`nedo-jittor-pure` (This Repo)** |
-| --- | --- | --- | --- |
-| **Core Framework** | PyTorch + `torch.compile` | Jittor | **100% Pure Jittor** |
-| **External Kernel Dependencies** | Triton + NVIDIA Warp | Triton + Warp + Custom CUDA/CUB | **None (zero `torch`, `triton`, `warp`, `jt.code`, `cuda_ops`)** |
-| **Hardware Support** | NVIDIA GPU (CUDA) | NVIDIA GPU (CUDA) | **CPU (`--device cpu`) + NVIDIA GPU (`--device cuda`) + any Jittor backend** |
-| **Checkpoint Compatibility** | PyTorch `.pt` | Torch-free `.pt` loader | **Torch-free `.pt` loader (bidirectional CPU/GPU portable)** |
-| **Inference Speed (RTX 4090)** | ~443 s (15 examples) | ~279 s (15 examples, 1.59×) | Portable meta-ops (`~30–66 ms/step` tet; `~0.35–0.65 s/step` cloth) |
-| **Training Speed (RTX 4090)** | `8.39 ms/step` (`batch=32`) | `8.82 ms/step` (`batch=32`) | `~128–150 ms/step` (`batch=8`, GPU) / `~550 ms/step` (`batch=2`, CPU) |
-
-> **When to use which repository?**
-> - Choose **`nedo-jittor-pure`** when you need **hardware portability** (CPU-only machines, non-NVIDIA/multi-backend Jittor targets, or clean pure-Jittor research/education without maintaining Triton/Warp/CUDA C++ kernels).
-> - Choose **`nedo-jittor`** (CUDA/Warp/Triton) when targeting **maximum throughput on NVIDIA GPUs**.
+| Branch | Purpose | Custom Device Kernels |
+| :--- | :--- | :--- |
+| **`pure-jittor`** (this branch) | Universal pure-Jittor baseline across CUDA / CPU / MUSA / Ascend | None (`0` `jt.code` / C++) |
+| **`opt/musa`** | Moore Threads MUSA (& CUDA) native SIMT `jt.code` fused kernels | Optional `--backend native` (`mcc` / `nvcc`) |
+| **`opt/ascend`** | Huawei Ascend CANN zero-host-roundtrip & Ascend C / `aclnn` ops | Optional `--backend native` (`bisheng` / `aclnn`) |
+| **`main`** | NVIDIA-specialized Jittor + Triton + Warp port | CUDA + Triton + Warp |
 
 ---
 
 ## Installation
-
-Pure Jittor requires only standard Python scientific packages (no PyTorch, no Triton, no Warp):
 
 ```bash
 conda env create -f environment.yml
 conda activate nedo-jittor-pure
 ```
 
-Or install directly via `pip`:
+Or via `pip`:
 
 ```bash
 pip install "jittor>=1.3.10" numpy scipy PyYAML trimesh
-# Optional: for rendering preview videos
-pip install pyvista imageio imageio-ffmpeg
+# Optional: headless MP4 rendering and automated test suite
+pip install pyvista imageio imageio-ffmpeg Pillow pytest
 ```
 
-> **Note for CUDA 12 without cuDNN**: NeDO contains no convolution layers. If your CUDA toolkit does not include cuDNN headers, set `export conv_opt=1` before running on GPU.
+- **CUDA 12 without cuDNN**: NeDO uses no convolution operators; export `conv_opt=1` if cuDNN headers are absent.
+- **Moore Threads MUSA (`Jittor_MUSA` + MUSA 5.x)**: inspect/apply compiler compatibility fixes via `python scripts/patch_jittor_musa.py --check` (remove `--check` to apply).
+- **Huawei Ascend CANN (`Jittor ACL` 1.3.11)**: inspect/apply ACL operator fixes via `python scripts/patch_jittor_acl.py --check` (remove `--check` to apply).
 
 ---
 
-## Usage (`--device auto | cuda | cpu`)
+## Usage (`--device` × `--backend`)
 
-All CLI entrypoints preserve the exact interface of `zhojyu/nedo`, with `--device` supporting `auto` (default), `cuda`, and `cpu`.
+All entrypoints support:
+- `--device auto | cuda | musa | ascend | rocm | mps | cpu` (strictly verified against actual hardware runtime)
+- `--backend auto | optimized | jittor` (`optimized` enables exact narrow-band DAT sub-caching, static gather-scatter tables, vertex-ball GEMM body culling, 14-offset half-space EE spatial hashing, and packed multi-episode training; `jittor` runs the unculled reference path)
 
-### 1. Inference (`infer.py`)
+### 1. Inference & Rendering
 
-Download and unpack `nedo-examples/` next to this repository, then run any of the 15 official examples using the included pretrained checkpoint `checkpoints/2026-12-05.pt` (loaded without PyTorch):
+Unpack `nedo-examples/` next to the repository root, then run any of the 15 official scenes using `checkpoints/2026-12-05.pt` (loaded without PyTorch):
 
 ```bash
-# GPU inference (auto-detected or explicit --device cuda)
-python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat --device cuda
-
-# CPU-only inference (runs identically on any x86_64/ARM CPU without a GPU)
-OMP_NUM_THREADS=16 python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat-cpu --device cpu
-
-# Render preview video (use xvfb-run -a on headless Linux)
+python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat --device auto
 python render.py outputs/teapot-flat
 ```
 
-### 2. Data Preparation (`prepare_data.py`)
+### 2. Data Preparation & Training
 
 ```bash
 python prepare_data.py --config train.yaml
+python train.py --config train.yaml --output outputs/train --device cuda
+python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt --steps 1000 --device cuda
 ```
 
-### 3. Training (`train.py`)
+---
+
+## Automated Testing & Continuous Maintenance
+
+The repository includes a two-tier verification pipeline designed for automated PR validation and upstream synchronization:
 
 ```bash
-# GPU training
-python train.py --config train.yaml --output outputs/train_gpu --device cuda
+# 1. Unit & regression checks + zero-dataset quick suite (CPU or GPU, ~30-70s)
+pytest -q
+python -m bench.score --quick --device cpu --backend optimized --output outputs/quick_cpu
+python -m bench.score --quick --device cuda --backend optimized --output outputs/quick_cuda
 
-# CPU training (smaller pool/batch recommended for CPU debugging/testing)
-OMP_NUM_THREADS=16 python train.py --config train.yaml --output outputs/train_cpu --device cpu --steps 100
+# 2. Standalone cross-hardware primitive + end-to-end micro-benchmark
+python benchmark_hardware.py --device auto --json outputs/hw_bench.json
 
-# Resume from any saved checkpoint (cross-hardware compatible between CPU and GPU)
-python train.py --config train.yaml --output outputs/train_cpu --resume outputs/train_cpu/checkpoint.pt --steps 200 --device cpu
+# 3. Full 14-case official regression & visual comparison (excludes kick)
+python -m bench.score --full --device cuda --backend optimized --gpus 0,1 --output outputs/eval_14cases
 ```
 
----
-
-## Verification Results (Cross-Hardware: Dual Xeon CPU & RTX 4090 GPU)
-
-Tested on **Dual Intel Xeon Platinum 8336C (CPU, AVX-512)** and **NVIDIA GeForce RTX 4090 (GPU, sm_89)** with zero forbidden imports (`torch`, `triton`, `warp`, `libcudart`, `cuda_ops`, `jt.code` = **0 matches**).
-
-### 1. Numerical Parity vs. Official PyTorch `zhojyu/nedo` (`5f9e94f`)
-
-| Module / Test | Hardware | Key Metric vs. Official PyTorch |
-| --- | --- | --- |
-| `Detector` (`basketball` frame 0, VT/EE) | GPU | VT **`symdiff=0`** (`643,462/643,462`), EE **`symdiff=0`** (`1,593,314/1,593,314`) |
-| `Detector` (`basketball` frame 0, VT/EE) | CPU | VT `symdiff=3`, EE **`symdiff=0`** |
-| `BodyContactQuery` (`basketball`, open body mesh) | GPU & CPU | **`missed=0`**, **`sign_mismatch=0`**, clearance max diff `4.44e-7`–`4.62e-7` |
-| `DAT` (`basketball` 1-step) | GPU / CPU | `pos_max = 1.38e-5` (GPU) / `1.50e-5` (CPU), `refresh=[1]==[1]` |
-| 3-Step Solver (`beam-mass-ratio`, 90 iters) | GPU / CPU | `pos_max = 2.88e-5` (GPU) / `3.06e-5` (CPU) |
-| 3-Step Solver (`sphere`, cloth+body, 90 iters) | GPU / CPU | `pos_max = 2.66e-5` (GPU) / `3.20e-5` (CPU) |
-| 3-Step Solver (`basketball`, 3 garments, 90 iters) | GPU / CPU | `pos_max = 9.15e-4` (GPU) / `5.43e-4` (CPU) |
-| 3-Step Solver (`kick`, `JointBody` + `BodyDAT`) | GPU | `body_pos_max = 0.00e+00`, `pair_contact` within `0.01%` |
-
-### 2. Cross-Hardware Training Verification (Muon + AdamW)
-
-| Test | Hardware | Result |
-| --- | --- | --- |
-| **CPU vs. GPU Gradient Parity** (`24` param tensors) | Xeon CPU vs. RTX 4090 | Loss rel diff **`1.33e-6`**, all 24 grads max rel L2 diff **`3.68e-5`** |
-| **GPU Training Convergence Test** (`pool=12, batch=8`) | RTX 4090 (`--device cuda`) | **2,000 steps** complete in `300.5 s` (`~128 ms/step` steady), `8/8` accepted, zero `stop_grad`/NaN warnings |
-| **CPU Training + `--resume` Test** (`pool=2, batch=2`) | Xeon CPU (`--device cpu`) | Steps `0→10` (`~550 ms/step` steady) + `--resume` `10→14` complete, `2/2` accepted |
-| **Cross-Hardware Checkpoint Portability** | GPU-trained → CPU infer | `weights_002000.pt` (trained on RTX 4090) loaded & ran on CPU (`teapot-flat`, 30 steps in `3.51 s`, `bad=0.0`) |
-
-> Note: The 2,000-step GPU run (`batch=8`) is a functional/convergence verification run (~0.1% of the official 500,000-step `batch=32` schedule). For production inference, use `checkpoints/2026-12-05.pt`.
-
-### 3. Official 15-Example Inference Verification (`checkpoints/2026-12-05.pt`)
-
-All **15 / 15 official examples** pass with `status = complete`, `bad_edge_fraction = 0.0000`, and zero dropped collision candidates (`vt_dropped = 0`, `ee_dropped = 0`):
-
-- **Full-Length GPU Rollouts (6 cases)**:
-  - `beam-mass-ratio` (`240/240`, `13.3 s`, `edge_p99 = 1.0222` vs official `1.022`)
-  - `beam-stiffness-ratio` (`240/240`, `6.9 s`, `edge_p99 = 1.8842` vs official `1.884`)
-  - `teapot-flat` (`480/480`, `20.1 s`, `edge_p99 = 1.0001` vs official `1.000`)
-  - `teapot-random` (`1200/1200`, `79.4 s`, `edge_p99 = 1.0004` vs official `1.000`)
-  - `rumba` (`1452/1452`, `613.5 s`, `edge_p99 = 1.1440` vs official `1.142`, `depth = 0.00 mm`)
-  - `sphere` (`1800/1800`, `1145.9 s`, `edge_p99 = 1.0647` vs official `1.064`, `depth = 0.00 mm`)
-- **60-Step End-to-End GPU Rollouts (9 heavy contact / long-horizon cases)**:
-  - `twist` (`4.0 s`), `jump` (`11.0 s`), `two-layers` (`18.5 s`), `franka` (`23.3 s`), `ballet` (`28.9 s`), `breakdancing` (`38.2 s`), `basketball` (`42.4 s`), `squishy-ball` (`104.6 s`), `kick` (`300.0 s`, `JointBody` + `BodyDAT`, `depth = 0.00 mm`) — all `bad_edge_fraction = 0.0000`.
-- **CPU-Only End-to-End Rollouts (`--device cpu`)**:
-  - `beam-mass-ratio` (30 steps, `4.38 s`, `bad = 0.0`), `teapot-flat` (30 steps, `11.40 s`, `bad = 0.0`), `sphere` (10 steps, `59.53 s`, `bad = 0.0`, `depth = 0.00 mm`).
+`bench.score --full` simulates all 14 official examples (61,853 total steps, excluding `kick`) to full length against the frozen upstream baseline [`bench/baselines/official_nedo_14cases.json`](./bench/baselines/official_nedo_14cases.json), checking completion steps, `edge_p99` stretch parity, `bad_edge_fraction`, per-case/total simulation runtime, and rendering MP4 preview videos plus keyframe comparison strips.
 
 ---
 
-## License
+## Official 14-Case Full-Length Benchmark (`pure-jittor`, RTX 4090)
 
-MIT License (see [LICENSE](./LICENSE)).
+All **14 / 14** official examples (61,853 steps total, excluding `kick`) pass full-horizon rollout and visual verification against Official PyTorch NeDO (`zhojyu/nedo` `5f9e94f`, which uses `torch.compile` + custom Triton + NVIDIA Warp kernels):
+
+| Case | Steps | Pure-Jittor Sim (s) | Official PyTorch+Triton+Warp (s) | Pure-Jittor `edge_p99` | Official `edge_p99` | `\|Δp99\|` | `bad_edge` | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `beam-mass-ratio` | 240 | 5.51 | 2.75 | 1.0222 | 1.0222 | 0.0000 | 0.0000 | PASS |
+| `beam-stiffness-ratio` | 240 | 5.46 | 2.38 | 1.8839 | 1.8841 | 0.0001 | 0.0000 | PASS |
+| `teapot-flat` | 480 | 3.77 | 1.03 | 1.0005 | 1.0000 | 0.0005 | 0.0000 | PASS |
+| `teapot-random` | 1,200 | 46.86 | 2.55 | 1.0001 | 1.0001 | 0.0001 | 0.0000 | PASS |
+| `squishy-ball` | 1,200 | 839.03 | 11.35 | 1.0960 | 1.1026 | 0.0066 | 0.0000 | PASS |
+| `twist` | 10,801 | 1,527.63 | 14.74 | 1.8261 | 1.7902 | 0.0359 | 0.0000 | PASS |
+| `sphere` | 1,800 | 452.80 | 8.47 | 1.0653 | 1.0635 | 0.0019 | 0.0000 | PASS |
+| `two-layers` | 4,040 | 586.58 | 8.59 | 1.1836 | 1.2417 | 0.0581 | 0.0000 | PASS |
+| `basketball` | 12,260 | 5,296.00 | 79.86 | 1.1277 | 1.1273 | 0.0003 | 0.0000 | PASS |
+| `breakdancing` | 11,240 | 3,724.66 | 50.10 | 1.2733 | 1.3317 | 0.0584 | 0.0004 | PASS |
+| `jump` | 2,890 | 232.74 | 4.33 | 1.1230 | 1.1262 | 0.0032 | 0.0000 | PASS |
+| `ballet` | 3,870 | 692.28 | 11.22 | 1.1393 | 1.1403 | 0.0011 | 0.0000 | PASS |
+| `franka` | 10,140 | 1,295.64 | 9.44 | 1.0385 | 1.0397 | 0.0012 | 0.0000 | PASS |
+| `rumba` | 1,452 | 180.00 | 3.25 | 1.1443 | 1.1422 | 0.0020 | 0.0000 | PASS |
+| **Total (14 cases)** | **61,853** | **14,888.98** | **210.07** | — | — | **max 0.0584** | — | **14/14 PASS** |
+
+Cross-hardware end-to-end verification (`15 / 15` examples including `kick` smoke/full checks, plus Muon + AdamW training & `--resume`) has also been validated on **Dual Intel Xeon Platinum 8336C (CPU)**, **Moore Threads MTT S4000 (48 GB, MUSA 5.2.0)**, and **Huawei Ascend 910B2 / 910B4 (64 GB / 32 GB, CANN 8.x/9.x)**.
+
+---
+
+## License & Third-Party Notices
+
+Source code is licensed under the **Apache-2.0 License** (see [`LICENSE`](./LICENSE)). Collision geometry routines in `nedo/collision/` adapt Apache-2.0 components from [Newton](https://github.com/newton-physics/newton). External scene/training datasets (`nedo-examples/`, `Cloth3D`, `AMASS`, `SMPL`) remain subject to their respective upstream dataset licenses.

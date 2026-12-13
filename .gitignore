@@ -4,4 +4,6 @@ __pycache__/
 
 outputs/
 .cache/
+.pytest_cache/
+hardware_bench_*.json
 .DS_Store

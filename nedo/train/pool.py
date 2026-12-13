@@ -1,5 +1,3 @@
-"""Episode pool for multi-horizon physical training (100% Pure Jittor, CPU & GPU)."""
-
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 import math
 
@@ -152,7 +150,10 @@ class EpisodePool:
         if state.candidate is None:
             self._pending.append(episode)
         else:
-            state.body_contact = solver.body_query.query(state.positions, control.body_next, control.body_current)
+            cull_r = max(0.10, 10.0 * float(solver.model.config.body_contact_radius))
+            state.body_contact = solver.body_query.query(
+                state.positions, control.body_next, control.body_current, cull_radius=cull_r,
+            )
             state.collision_snapshot = solver.detect(state.inertial)
             episode._cache.clear_gradient()
         return episode

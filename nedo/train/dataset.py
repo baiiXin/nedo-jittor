@@ -1,5 +1,3 @@
-"""Garment dataset and motion sequence sampling (100% Pure Jittor, CPU & GPU)."""
-
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -13,7 +11,6 @@ from .smpl import sample_body_and_garment
 
 
 def resample(pose: np.ndarray, translation: np.ndarray, factor: int) -> tuple[np.ndarray, np.ndarray]:
-    """SLERP-resample SMPL axis-angle poses and linearly interpolate translations."""
     if factor == 1 or len(pose) < 2:
         return pose, translation
 
