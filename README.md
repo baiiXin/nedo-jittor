@@ -1,4 +1,4 @@
-# NeDO-Jittor (`opt/ascend`)
+# Neural Deformable Optimizer (NeDO) — Jittor (`opt/ascend`)
 
 **NeDO-Jittor (`opt/ascend`)** is the **Huawei Ascend NPU** hardware-accelerated branch of [NeDO-Jittor](https://github.com/baiiXin/nedo-jittor), reimplementing [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) for **Ascend 910B NPUs (`Jittor ACL` + CANN 8.x/9.x)**. It eliminates all `4,132` NPU-to-CPU operator fallbacks and host NumPy round-trips via dense-2D NPU reductions, zero-copy `aclnn` (`libopapi.so`) operator bindings, and optional Ascend C AI-Vector-Core kernels—passing all **15/15** official examples and end-to-end self-supervised training on Ascend 910B2 without PyTorch or `torch_npu`.
 
