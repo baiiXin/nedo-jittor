@@ -1,4 +1,4 @@
-# NeDO-Jittor
+# Neural Deformable Optimizer (NeDO) — Jittor
 
 **NeDO-Jittor** is a zero-PyTorch, [Jittor](https://github.com/Jittor/jittor)-based high-performance reimplementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). This `main` branch targets NVIDIA CUDA GPUs with custom CUDA/CUB, Warp, and Triton kernels—preserving full CLI, YAML configuration, and official `.pt` checkpoint drop-in compatibility while achieving **1.30×** faster total simulation across all 15 official examples (**1.40×** on heavy contact scenes, up to **1.67×** on `kick`).
 
