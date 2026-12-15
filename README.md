@@ -1,13 +1,14 @@
 # Neural Deformable Optimizer (NeDO) — Jittor (`pure-jittor`)
 
-**NeDO-Jittor (`pure-jittor`)** is a 100% hardware-portable, Pure-[Jittor](https://github.com/Jittor/jittor) reimplementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). It replaces all PyTorch, Triton, NVIDIA Warp, and custom CUDA/C++ kernels with standard Jittor tensor operators (`jt.Var`, `matmul`, `argsort`, `searchsorted`, `reindex_reduce`, `scatter`), running out of the box across **NVIDIA CUDA GPUs**, **x86_64/ARM64 CPUs**, **Moore Threads MUSA GPUs**, and **Huawei Ascend CANN NPUs** with full CLI, YAML, and `.pt` checkpoint compatibility.
+**NeDO-Jittor (`pure-jittor`)** is an experimental, 100% hardware-portable Pure-[Jittor](https://github.com/Jittor/jittor) reference implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). It replaces all PyTorch, Triton, NVIDIA Warp, and custom CUDA/C++ kernels with standard Jittor tensor operators (`jt.Var`, `matmul`, `argsort`, `searchsorted`, `reindex_reduce`, `scatter`) to run across CUDA, CPU, MUSA, and Ascend—serving as a zero-custom-kernel portability baseline (running `~50×–70×` slower than official NeDO on heavy cloth scenes).
 
-| Branch | Target Hardware | Kernel Stack | Positioning |
+| Branch | Target Hardware | Kernel Stack | Performance vs. Official & Usability |
 |---|---|---|---|
-| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | Maximum NVIDIA throughput (**1.30×** faster than PyTorch across all 15 examples) |
-| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) *(Current)* | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` C++/CUDA/Triton/Warp) | Zero-compilation cross-hardware baseline & automated CI suite |
-| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) | Moore Threads MUSA (& CUDA) | Pure Jittor + warp-size-agnostic `jt.code` SIMT (`mcc`/`nvcc`) | Jittor on MTT S4000/S5000 (see also native [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
-| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + zero-host-roundtrip `aclnn` & Ascend C | Jittor ACL / CANN 8.x–9.x NPU acceleration (`0` CPU fallbacks) |
+| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | **Production-ready** — `234.2 s` across all 15 scenes on RTX 4090 (`1.30×` vs. `8124a20`, on par with latest upstream); `500k` training in `1h14m` |
+| | | | |
+| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) *(Current)* | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` custom kernels) | **Experimental / Low usability** — `~50×–70×` slower than official on cloth (`~4.1h` for 14 scenes); portability reference only |
+| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) | Moore Threads MUSA (& CUDA) | Pure Jittor + `jt.code` SIMT (`mcc`/`nvcc`) | **Experimental / Limited usability** — `~15×–25×` slower than official RTX 4090 on cloth (for usable MUSA speed, use [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
+| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + `aclnn` & Ascend C | **Experimental / Low usability** — `~60×–400×` slower than official RTX 4090 on cloth (`~2.9–5.5 s/step`); functional NPU baseline |
 
 [Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
@@ -39,25 +40,39 @@
 
 ### 2. Full-Horizon 14-Example Regression Benchmark (`--device cuda --backend optimized`, RTX 4090)
 
-Tested with `checkpoints/2026-12-05.pt` against the frozen Official NeDO baseline (`bench/baselines/official_nedo_14cases.json`, `61,853` total steps across all 14 standard scenes; note Original uses custom Triton + Warp + `torch.compile` CUDA Graph kernels while `pure-jittor` uses **zero** custom device kernels):
+Tested with `checkpoints/2026-12-05.pt` (`61,853` total steps across all 14 standard scenes; Official RTX 4090 reference from `zhojyu/nedo` `main@8124a20` Warm-JIT):
 
-| Example | Steps | Original (Warp+Triton) Sim (s) | Pure-Jittor Sim (s) | Official `edge_p99` | Pure-Jittor `edge_p99` | `\|Δp99\|` | `bad_edge` | Status |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `beam-mass-ratio` | 240 | 2.75 | 5.51 | 1.0222 | 1.0222 | 0.0000 | 0.0000 | PASS |
-| `beam-stiffness-ratio` | 240 | 2.38 | 5.46 | 1.8841 | 1.8839 | 0.0001 | 0.0000 | PASS |
-| `teapot-flat` | 480 | 1.03 | 3.77 | 1.0000 | 1.0005 | 0.0005 | 0.0000 | PASS |
-| `teapot-random` | 1,200 | 2.55 | 46.86 | 1.0001 | 1.0001 | 0.0001 | 0.0000 | PASS |
-| `squishy-ball` | 1,200 | 11.35 | 839.03 | 1.1026 | 1.0960 | 0.0066 | 0.0000 | PASS |
-| `twist` | 10,801 | 14.74 | 1,527.63 | 1.7902 | 1.8261 | 0.0359 | 0.0000 | PASS |
-| `sphere` | 1,800 | 8.47 | 452.80 | 1.0635 | 1.0653 | 0.0019 | 0.0000 | PASS |
-| `two-layers` | 4,040 | 8.59 | 586.58 | 1.2417 | 1.1836 | 0.0581 | 0.0000 | PASS |
-| `jump` | 2,890 | 4.33 | 232.74 | 1.1262 | 1.1230 | 0.0032 | 0.0000 | PASS |
-| `ballet` | 3,870 | 11.22 | 692.28 | 1.1403 | 1.1393 | 0.0011 | 0.0000 | PASS |
-| `franka` | 10,140 | 9.44 | 1,295.64 | 1.0397 | 1.0385 | 0.0012 | 0.0000 | PASS |
-| `rumba` | 1,452 | 3.25 | 180.00 | 1.1422 | 1.1443 | 0.0020 | 0.0000 | PASS |
-| `basketball` | 12,260 | 79.86 | 5,296.00 | 1.1273 | 1.1277 | 0.0003 | 0.0000 | PASS |
-| `breakdancing` | 11,240 | 50.10 | 3,724.66 | 1.3317 | 1.2733 | 0.0584 | 0.0004 | PASS |
-| **14-Case Total / Max** | **61,853** | **210.07** | **14,888.98** | **—** | **—** | **0.0584** | **13/14 = 0** | **14/14 PASS** |
+| Example | Steps | Official RTX 4090 Sim (s) | Pure-Jittor Sim (s) | Ratio vs. Official | Official `edge_p99` | Pure-Jittor `edge_p99` | `\|Δp99\|` | `bad_edge` | Status |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `two-layers` | 4,040 | 8.24 | 586.58 | 71.2× | 1.2120 | 1.1836 | 0.0284 | 0.0000 | PASS |
+| `jump` | 2,890 | 4.05 | 232.74 | 57.5× | 1.1232 | 1.1230 | 0.0002 | 0.0000 | PASS |
+| `ballet` | 3,870 | 10.35 | 692.28 | 66.9× | 1.1264 | 1.1393 | 0.0129 | 0.0000 | PASS |
+| `sphere` | 1,800 | 5.74 | 452.80 | 78.9× | 1.0650 | 1.0653 | 0.0003 | 0.0000 | PASS |
+| `twist` | 10,801 | 13.89 | 1,527.63 | 110.0× | 1.7944 | 1.8261 | 0.0317 | 0.0000 | PASS |
+| `franka` | 10,140 | 8.94 | 1,295.64 | 144.9× | 1.0382 | 1.0385 | 0.0003 | 0.0000 | PASS |
+| `rumba` | 1,452 | 3.05 | 180.00 | 59.0× | 1.1449 | 1.1443 | 0.0006 | 0.0000 | PASS |
+| `squishy-ball` | 1,200 | 11.30 | 839.03 | 74.2× | 1.0985 | 1.0960 | 0.0025 | 0.0000 | PASS |
+| `teapot-random` | 1,200 | 2.47 | 46.86 | 19.0× | 1.0002 | 1.0001 | 0.0001 | 0.0000 | PASS |
+| `teapot-flat` | 480 | 1.07 | 3.77 | 3.5× | 1.0001 | 1.0005 | 0.0004 | 0.0000 | PASS |
+| `beam-mass-ratio` | 240 | 0.80 | 5.51 | 6.9× | 1.0222 | 1.0222 | 0.0000 | 0.0000 | PASS |
+| `beam-stiffness-ratio` | 240 | 0.81 | 5.46 | 6.7× | 1.8839 | 1.8839 | 0.0000 | 0.0000 | PASS |
+| `basketball` *(Heavy)* | 12,260 | 86.41 | 5,296.00 | 61.3× | 1.1203 | 1.1277 | 0.0074 | 0.0000 | PASS |
+| `breakdancing` *(Heavy)* | 11,240 | 50.47 | 3,724.66 | 73.8× | 1.3377 | 1.2733 | 0.0644 | 0.0004 | PASS |
+| **14-Case Total (excl. `kick`)** | **61,853** | **207.59** | **14,888.98** | **71.7×** | **—** | **—** | **max 0.0644** | **13/14 = 0** | **14/14 PASS** |
+
+### 3. Reproduce Benchmarks & Community Contributions
+
+The unified two-layer verification suite is included under [`benchmarks/`](./benchmarks) alongside [`bench/`](./bench):
+
+```bash
+# Layer 1: zero-dataset 4-submodule exact Golden check (Collision, Gradients, Network, DAT)
+python benchmarks/verify_submodules.py --device auto --backend optimized
+
+# Layer 2: rollout benchmark (--suite fast12 | heavy3 | all15) & 4x4 final-frame audit PNG
+python benchmarks/run_benchmark.py --suite fast12 --device auto --backend optimized --render-audit
+```
+
+Community contributions to accelerate this pure-operator engine are warmly welcome! Please verify numerical parity and runtime improvements via `benchmarks/verify_submodules.py` and `benchmarks/run_benchmark.py` before submitting a Pull Request; suggestions and PRs to improve the benchmark suite itself are also welcome.
 
 ## Quick Start
 
@@ -67,31 +82,22 @@ Tested with `checkpoints/2026-12-05.pt` against the frozen Official NeDO baselin
 git clone -b pure-jittor https://github.com/baiiXin/nedo-jittor.git
 cd nedo-jittor
 pip install "jittor>=1.3.10" numpy scipy PyYAML trimesh
-pip install pyvista imageio imageio-ffmpeg Pillow pytest  # optional, for rendering & automated tests
+pip install pyvista imageio imageio-ffmpeg matplotlib Pillow pytest  # optional, for rendering & tests
 ```
 
-- **CUDA 12 without cuDNN:** Export `conv_opt=1`.
-- **Moore Threads MUSA / Huawei Ascend ACL:** Check optional upstream Jittor wrapper fixes via `python scripts/patch_jittor_musa.py --check` or `python scripts/patch_jittor_acl.py --check`.
-
-### Run Examples & Automated Tests
+### Run Examples
 
 Unpack [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) into `../nedo-examples/`:
 
 ```bash
-# Single example inference & preview video on any supported device (auto | cuda | musa | ascend | cpu)
 python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --output outputs/teapot-flat --device auto
 python render.py outputs/teapot-flat
-
-# Unit tests, zero-dataset quick regression (~30-70s), and cross-hardware micro-benchmark
 pytest -q
-python -m bench.score --quick --device auto --backend optimized --output outputs/quick
-python benchmark_hardware.py --device auto --json outputs/hw_bench.json
 ```
 
 ## Compatibility & Limitations
 
-- **100% Feature Parity, Zero Custom Kernels:** Supports all 15 upstream scenes (cloth, self-collision `DAT`, `BodyContactQuery`, `StitchEnergy`, `JointBody` / `BodyDAT`, volumetric `TetEnergy` / `SurfaceDetector`), `prepare_data.py`, `train.py` (`--resume`), and `render.py` using pure Jittor operators.
-- **Throughput vs. Native Kernel Branches:** Because fine-grained BVH traversal and 2M-pair CCD separator checks execute as high-level tensor ops without Warp/CUDA Graph fusion, `pure-jittor` runs ~`50×–70×` slower than `main` on heavy cloth scenes (`kick` is excluded from `--full` CI for runtime budget). Use [`main`](https://github.com/baiiXin/nedo-jittor/tree/main) on NVIDIA GPUs, [`opt/musa`](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) (or [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) on Moore Threads GPUs, and [`opt/ascend`](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) on Huawei Ascend NPUs for hardware-specific acceleration.
+- **Experimental Usability Warning:** Because BVH queries and 2M-pair CCD separator checks run as high-level Jittor tensor operators without Warp/CUDA Graph fusion, `pure-jittor` is **`~50×–70×` slower** than official NeDO on heavy cloth scenes and is **not recommended for production rollouts**. Use [`main`](https://github.com/baiiXin/nedo-jittor/tree/main) on NVIDIA GPUs and [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa) on Moore Threads GPUs.
 
 ## Acknowledgements
 
