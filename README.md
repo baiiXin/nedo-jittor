@@ -1,13 +1,14 @@
 # Neural Deformable Optimizer (NeDO) — Jittor
 
-**NeDO-Jittor** is a zero-PyTorch, [Jittor](https://github.com/Jittor/jittor)-based high-performance reimplementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). This `main` branch targets NVIDIA CUDA GPUs with custom CUDA/CUB, Warp, and Triton kernels—preserving full CLI, YAML configuration, and official `.pt` checkpoint drop-in compatibility while achieving **1.30×** faster total simulation across all 15 official examples (**1.40×** on heavy contact scenes, up to **1.67×** on `kick`).
+**NeDO-Jittor** is a zero-PyTorch, [Jittor](https://github.com/Jittor/jittor) + CUDA reimplementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). This `main` branch targets NVIDIA GPUs with custom CUDA/CUB, Warp, and Triton kernels—preserving full CLI, YAML configuration, and official `.pt` checkpoint drop-in compatibility while completing all 15 official examples in **234.2 s** (**1.30×** faster than `zhojyu/nedo@8124a20` and on par with the latest upstream release) and 500,000-step training in **1h14m** on a single RTX 4090.
 
-| Branch | Target Hardware | Kernel Stack | Positioning |
+| Branch | Target Hardware | Kernel Stack | Performance vs. Official & Usability |
 |---|---|---|---|
-| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) *(Current)* | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | Maximum NVIDIA throughput (**1.30×** faster than PyTorch across all 15 examples) |
-| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` C++/CUDA/Triton/Warp) | Zero-compilation cross-hardware baseline & automated CI suite |
-| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) | Moore Threads MUSA (& CUDA) | Pure Jittor + warp-size-agnostic `jt.code` SIMT (`mcc`/`nvcc`) | Jittor on MTT S4000/S5000 (see also native [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
-| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + zero-host-roundtrip `aclnn` & Ascend C | Jittor ACL / CANN 8.x–9.x NPU acceleration (`0` CPU fallbacks) |
+| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) *(Current)* | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | **Production-ready** — `234.2 s` across all 15 scenes on RTX 4090 (`1.30×` vs. `8124a20`, on par with latest upstream); `500k` training in `1h14m` |
+| | | | |
+| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` custom kernels) | **Experimental / Low usability** — `~50×–70×` slower than official on cloth (`~4.1h` for 14 scenes); portability reference only |
+| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) | Moore Threads MUSA (& CUDA) | Pure Jittor + `jt.code` SIMT (`mcc`/`nvcc`) | **Experimental / Limited usability** — `~15×–25×` slower than official RTX 4090 on cloth (for usable MUSA speed, use [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
+| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + `aclnn` & Ascend C | **Experimental / Low usability** — `~60×–400×` slower than official RTX 4090 on cloth (`~2.9–5.5 s/step`); functional NPU baseline |
 
 [Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
@@ -28,7 +29,7 @@
 
 ## Benchmarks
 
-**Testbed:** Single exclusive NVIDIA GeForce RTX 4090 (24 GB, Driver `555.58`). **Original:** `zhojyu/nedo` (`main@8124a20`, Python 3.14, PyTorch `2.14.1+cu126`, Warp `1.17.0`). **Ours:** `NeDO-Jittor` (`main`, Python 3.12, Jittor `1.3.11`, CUDA `12.4`, Triton `3.9.0`, Warp `1.17.0`, no PyTorch). Pretrained weights: `checkpoints/2026-12-05.pt`. All timings measure Warm-JIT pure simulation time (`result.json["seconds"]`, `Steps/s = Steps / Sim_s`).
+**Testbed:** Single exclusive NVIDIA GeForce RTX 4090 (24 GB, Driver `555.58`). **Official:** `zhojyu/nedo` (`main@8124a20`, Python 3.14, PyTorch `2.14.1+cu126`, Warp `1.17.0`). **Ours:** `NeDO-Jittor` (`main`, Python 3.12, Jittor `1.3.11`, CUDA `12.4`, Triton `3.9.0`, Warp `1.17.0`, no PyTorch). Pretrained weights: `checkpoints/2026-12-05.pt`. All timings report Warm-JIT pure simulation time (`result.json["seconds"]`, `Steps/s = Steps / Sim_s`).
 
 ### 1. Core Submodule Exact Parity (Identical Fixed Inputs vs. Official PyTorch Golden)
 
@@ -41,7 +42,7 @@
 
 ### 2. All 15 Official Examples — Performance & Physical Accuracy
 
-| Suite / Example | Steps | Original Sim (s) | Ours Sim (s) | Original Steps/s | Ours Steps/s | Speedup | Official `edge_p99` | Ours `edge_p99` | `\|Δp99\|` | Bad Edges |
+| Suite / Example | Steps | Official Sim (s) | Ours Sim (s) | Official Steps/s | Ours Steps/s | Speedup | Official `edge_p99` | Ours `edge_p99` | `\|Δp99\|` | Bad Edges |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`Fast-12` Subtotal / Mean** | **38,353** | **70.71** | **66.36** | **542.4** | **578.0** | **1.07×** | **1.2091** | **1.2094** | **0.0020** | **0** |
 | **`Heavy-3` Subtotal / Mean** | **24,952** | **234.80** | **167.85** | **106.3** | **148.7** | **1.40×** | **1.1866** | **1.1822** | **0.0065** | **0** |
@@ -62,7 +63,21 @@
 | `breakdancing` *(Heavy)* | 11,240 | 50.47 | 42.79 | 222.7 | 262.7 | **1.18×** | 1.3377 | 1.3247 | 0.0130 | 0 |
 | `kick` *(Heavy)* | 1,452 | 97.92 | 58.66 | 14.8 | 24.8 | **1.67×** | 1.1017 | 1.0985 | 0.0032 | 0 |
 
-*Metrics:* `edge_p99` is the final-frame 99th-percentile edge stretch ratio; `Bad Edges` is the final-frame count of edges exceeding `4×` rest length (`0` across all 15 scenes, `0` dropped VT/EE contact pairs, `0` inverted tetrahedra).
+*Metrics:* `edge_p99` is the final-frame 99th-percentile edge stretch ratio; `Bad Edges` counts final-frame edges exceeding `4×` rest length (`0` across all 15 scenes, `0` dropped VT/EE contact pairs, `0` inverted tetrahedra).
+
+### 3. Reproduce Benchmarks & Community Contributions
+
+The two-layer verification suite is included under [`benchmarks/`](./benchmarks):
+
+```bash
+# Layer 1: ~3s zero-dataset 4-submodule exact Golden check (Collision, Gradients, Network, DAT)
+python benchmarks/verify_submodules.py
+
+# Layer 2: 15-example (Fast-12 + Heavy-3) rollout benchmark & 4x4 final-frame visual audit PNG
+python benchmarks/run_benchmark.py --suite all15 --render-audit
+```
+
+Community contributions and kernel/backend optimizations are warmly welcome! Please run `benchmarks/verify_submodules.py` and `benchmarks/run_benchmark.py` to check numerical accuracy and performance before submitting a Pull Request; issues and PRs proposing improvements to the benchmark suite itself are also welcome.
 
 ## Quick Start
 
@@ -74,40 +89,34 @@ Requires Linux with an NVIDIA GPU and CUDA 12 (**no PyTorch required**):
 git clone https://github.com/baiiXin/nedo-jittor.git
 cd nedo-jittor
 conda env create -f environment.yml && conda activate nedo-jittor
-pip install pyvista imageio-ffmpeg  # optional, for video rendering
+pip install pyvista imageio-ffmpeg matplotlib  # optional, for video & audit sheet rendering
 ```
 
 If multiple CUDA toolkits exist or cuDNN headers are absent, set `export nvcc_path=/path/to/cuda-12.4/bin/nvcc` and `export conv_opt=1` before running.
 
-### Run Examples
+### Run Examples & Training
 
-Download [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) and unpack `nedo-examples/` next to `nedo-jittor/`, then run any or all 15 scenes with the official pretrained checkpoint:
+Download [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) and unpack `nedo-examples/` next to `nedo-jittor/`:
 
 ```bash
-# Single example + quick preview video (prefix with `xvfb-run -a` on headless servers)
+# Single example + preview video (prefix with `xvfb-run -a` on headless servers)
 python infer.py --config examples/configs/two-layers.yaml --weights checkpoints/2026-12-05.pt --output outputs/two-layers
 python render.py outputs/two-layers
 
-# Reproduce all 15 official benchmark rollouts
-for cfg in examples/configs/*.yaml; do
-  python infer.py --config "$cfg" --weights checkpoints/2026-12-05.pt --output "outputs/$(basename "$cfg" .yaml)"
-done
+# Self-supervised 500k training (place unpacked datasets/ next to nedo-jittor/, see upstream NeDO layout)
+python prepare_data.py --config train.yaml
+python train.py --config train.yaml --output outputs/train
 ```
-
-For training dataset setup (`datasets/` next to `nedo-jittor/`), run `python prepare_data.py --config train.yaml` followed by `python train.py --config train.yaml --output outputs/train` (same dataset layout as [upstream NeDO](https://github.com/zhojyu/nedo)).
 
 ## Compatibility & Limitations
 
-- **Full Inference & Scene Coverage:** Supports 100% of upstream features—cloth simulation, self-collision (`DAT`), body BVH contact, multi-panel stitches & attachments (`StitchEnergy`), coupled body-cloth CCD (`JointBody` / `BodyDAT`), volumetric Neo-Hookean tetrahedra (`TetEnergy` / `SurfaceDetector`), `prepare_data.py`, and `render.py`.
-- **NVIDIA CUDA Specialization (`main`):** This branch uses custom CUDA/CUB, Warp, and Triton kernels (`sm_80+`, CUDA 12) for maximum throughput. Tiny meshes (<2k vertices, e.g., `beam-*`) incur ~0.3 s fixed Jittor runtime startup inside `seconds`, while compute-heavy scenes achieve `1.18×–1.67×` speedups.
-- **Training (`train.py`):** Executes all 500,000 steps end-to-end without PyTorch (~`8.8 ms/step` on RTX 4090 vs. ~`5.7 ms/step` with `torch.compile`), but self-trained checkpoints can still show higher checkpoint-to-checkpoint variance on hard contact scenes than `checkpoints/2026-12-05.pt`; we recommend the official pretrained weights for inference.
-- **Trajectory Non-Determinism:** Parallel GPU `atomic_add` operations introduce micro-fold trajectory divergence over 4,000–12,000 steps (matching the run-to-run variance of official PyTorch itself), while macroscopic stretch (`max |Δedge_p99| = 0.0130`) remains tightly aligned.
+- **Full Scene Coverage (Synced to Upstream `5f9e94f`):** Supports cloth simulation, self-collision (`DAT`), body BVH contact, multi-panel stitches & attachments (`StitchEnergy`), coupled body-cloth CCD (`JointBody` / `BodyDAT`), volumetric Neo-Hookean tetrahedra (`TetEnergy` / `SurfaceDetector`), `prepare_data.py`, and `render.py` (newer upstream `DeformableBody` co-simulation is not yet ported).
+- **Training (`train.py`):** Completes 500,000 steps end-to-end without PyTorch in **1h14m** (`8.82 ms/step` on RTX 4090 vs. `48m23s` / `5.67 ms/step` with `torch.compile`); self-trained checkpoints can still show higher checkpoint-to-checkpoint variance on hard contact scenes than `checkpoints/2026-12-05.pt`.
 
 ## Acknowledgements
 
 - Original paper and implementation: **Neural Deformable Optimizer** ([zhojyu/nedo](https://github.com/zhojyu/nedo)) by Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, and Anka He Chen† ([Paper](https://zhoujingyu.com/nedo.pdf)).
-- Divide and Truncate (DAT) in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton).
-- Scene assets and training datasets originate from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), [VTO-Dataset](https://github.com/isantesteban/vto-dataset), and [SMPL](https://smpl.is.tue.mpg.de).
+- Divide and Truncate (DAT) in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton). Scene and training datasets originate from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), [VTO-Dataset](https://github.com/isantesteban/vto-dataset), and [SMPL](https://smpl.is.tue.mpg.de).
 
 ```bibtex
 @misc{zhou2026nedo,
