@@ -1,4 +1,4 @@
-# NeDO-Jittor (`opt/musa`)
+# Neural Deformable Optimizer (NeDO) — Jittor (`opt/musa`)
 
 **NeDO-Jittor (`opt/musa`)** is the **Moore Threads MUSA** hardware-accelerated branch of [NeDO-Jittor](https://github.com/baiiXin/nedo-jittor), reimplementing [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) on top of the unified Pure-Jittor engine with **warp-size-agnostic native SIMT `jt.code` kernels** (`mcc` / `nvcc`). It runs all **15/15** official examples and end-to-end training on **Moore Threads MTT S4000 (48 GB, MUSA 5.2)** without PyTorch, Triton, or NVIDIA Warp, accelerating key collision/physics kernels by up to **19.8×** and end-to-end steps by up to **9.1×** over unoptimized Pure-Jittor. *(For maximum MUSA speed via `torch_musa` + `warp-musa` + `MUSAGraph`, see also [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa).)*
 
