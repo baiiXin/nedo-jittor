@@ -1,4 +1,4 @@
-# NeDO-Jittor (`pure-jittor`)
+# Neural Deformable Optimizer (NeDO) — Jittor (`pure-jittor`)
 
 **NeDO-Jittor (`pure-jittor`)** is a 100% hardware-portable, Pure-[Jittor](https://github.com/Jittor/jittor) reimplementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo). It replaces all PyTorch, Triton, NVIDIA Warp, and custom CUDA/C++ kernels with standard Jittor tensor operators (`jt.Var`, `matmul`, `argsort`, `searchsorted`, `reindex_reduce`, `scatter`), running out of the box across **NVIDIA CUDA GPUs**, **x86_64/ARM64 CPUs**, **Moore Threads MUSA GPUs**, and **Huawei Ascend CANN NPUs** with full CLI, YAML, and `.pt` checkpoint compatibility.
 
