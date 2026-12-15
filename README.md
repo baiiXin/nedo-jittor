@@ -1,13 +1,14 @@
 # Neural Deformable Optimizer (NeDO) — Jittor (`opt/musa`)
 
-**NeDO-Jittor (`opt/musa`)** is the **Moore Threads MUSA** hardware-accelerated branch of [NeDO-Jittor](https://github.com/baiiXin/nedo-jittor), reimplementing [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) on top of the unified Pure-Jittor engine with **warp-size-agnostic native SIMT `jt.code` kernels** (`mcc` / `nvcc`). It runs all **15/15** official examples and end-to-end training on **Moore Threads MTT S4000 (48 GB, MUSA 5.2)** without PyTorch, Triton, or NVIDIA Warp, accelerating key collision/physics kernels by up to **19.8×** and end-to-end steps by up to **9.1×** over unoptimized Pure-Jittor. *(For maximum MUSA speed via `torch_musa` + `warp-musa` + `MUSAGraph`, see also [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa).)*
+**NeDO-Jittor (`opt/musa`)** is an experimental **Moore Threads MUSA** branch of [NeDO-Jittor](https://github.com/baiiXin/nedo-jittor), adding **warp-size-agnostic native SIMT `jt.code` kernels** (`mcc` / `nvcc`) on top of the Pure-Jittor engine for `IGLICT/Jittor_MUSA`. While `3×–9×` faster than unoptimized Pure-Jittor, it still lacks graph capture and `muBLAS` TensorCore fusion (`~15×–25×` slower than official RTX 4090 on heavy cloth); **for practical MUSA simulation and 500k training (`4h51m`), please use [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa)**.
 
-| Branch | Target Hardware | Kernel Stack | Positioning |
+| Branch | Target Hardware | Kernel Stack | Performance vs. Official & Usability |
 |---|---|---|---|
-| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | Maximum NVIDIA throughput (**1.30×** faster than PyTorch across all 15 examples) |
-| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` C++/CUDA/Triton/Warp) | Zero-compilation cross-hardware baseline & automated CI suite |
-| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) *(Current)* | Moore Threads MUSA (& CUDA) | Pure Jittor + warp-size-agnostic `jt.code` SIMT (`mcc`/`nvcc`) | Jittor on MTT S4000/S5000 (see also native [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
-| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + zero-host-roundtrip `aclnn` & Ascend C | Jittor ACL / CANN 8.x–9.x NPU acceleration (`0` CPU fallbacks) |
+| [**`main`**](https://github.com/baiiXin/nedo-jittor/tree/main) | NVIDIA CUDA GPUs (`sm_80+`) | Jittor + CUDA/CUB + Warp + Triton | **Production-ready** — `234.2 s` across all 15 scenes on RTX 4090 (`1.30×` vs. `8124a20`, on par with latest upstream); `500k` training in `1h14m` |
+| | | | |
+| [**`pure-jittor`**](https://github.com/baiiXin/nedo-jittor/tree/pure-jittor) | CUDA / CPU / MUSA / Ascend | 100% Pure Jittor Tensor Ops (`0` custom kernels) | **Experimental / Low usability** — `~50×–70×` slower than official on cloth (`~4.1h` for 14 scenes); portability reference only |
+| [**`opt/musa`**](https://github.com/baiiXin/nedo-jittor/tree/opt/musa) *(Current)* | Moore Threads MUSA (& CUDA) | Pure Jittor + `jt.code` SIMT (`mcc`/`nvcc`) | **Experimental / Limited usability** — `~15×–25×` slower than official RTX 4090 on cloth (for usable MUSA speed, use [`nedo-musa`](https://github.com/baiiXin/nedo-musa)) |
+| [**`opt/ascend`**](https://github.com/baiiXin/nedo-jittor/tree/opt/ascend) | Huawei Ascend 910B NPUs | Pure Jittor + `aclnn` & Ascend C | **Experimental / Low usability** — `~60×–400×` slower than official RTX 4090 on cloth (`~2.9–5.5 s/step`); functional NPU baseline |
 
 [Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
@@ -29,71 +30,64 @@
 
 ### 1. Native SIMT Kernel Golden Parity & Speedup (`--backend native` vs. `--backend optimized`)
 
-All `nedo/backends/musa/kernels.py` operators use `block=128` with **zero `__shfl_*` or 32-lane warp assumptions** (safe across MTT S4000 `warpSize = 128`, MTT S5000 `warpSize = 32`, and NVIDIA `warpSize = 32`) and automatic fallback if `mcc`/`nvcc` is absent:
+All `nedo/backends/musa/kernels.py` operators use `block=128` with **zero `__shfl_*` or 32-lane warp assumptions** (safe across MTT S4000 `warpSize = 128`, MTT S5000 `warpSize = 32`, and NVIDIA `warpSize = 32`):
 
-| Submodule / Benchmark | `optimized` (Pure Jittor) | `native` (SIMT `jt.code`) | Speedup | Error vs. Reference Golden | Status |
+| Submodule / Benchmark | `optimized` (Pure Jittor) | `native` (SIMT `jt.code`) | Speedup vs. Pure Jittor | Error vs. Reference Golden | Status |
 |---|---:|---:|---:|---|---|
 | **Elasticity Gradients (Stretch + Bend)** | 1.087 ms | **0.055 ms** | **19.8×** | `max_err = 1.64e-7` | PASS |
 | **GNN `CSRNeighborMean` (Fwd + Bwd)** | 0.086 ms | **0.040 ms** | **2.15×** | `fwd/bwd max_err = 2.38e-7` | PASS |
 | **Body Contact Candidate Reduction** | 6.722 ms | **4.610 ms** | **1.46×** | `clearance_err = 5.96e-8` | PASS |
 | **Spatial-Hash VT + EE Narrowphase** | 6.832 ms | **2.974 ms** | **2.30×** | `vt_symdiff = 0`, `ee_symdiff = 0` | PASS |
 | **DAT Projection + Cloth Contact/Friction** | 10.261 ms | **0.529 ms** | **19.4×** | `grad_rel_err = 2.70e-5` | PASS |
-| **Official `basketball` (60 steps, warm)** | 373.00 ms/step | **127.86 ms/step** | **2.92×** | `RMS = 0.13 mm`, `Δp99 = 0.0002` | PASS |
+| **Official `basketball` (60 steps, RTX 4090)** | 373.00 ms/step | **127.86 ms/step** | **2.92×** *(still `~18×` slower than Official `6.96 ms`)* | `RMS = 0.13 mm`, `Δp99 = 0.0002` | PASS |
 
 ### 2. Moore Threads MTT S4000 (48 GB, MUSA 5.2.0) Real-Hardware Verification
 
-Tested on a single **Moore Threads MTT S4000** (`Driver & MUSA Toolkit 5.2.0`, `mcc` + `mublas` + `murand`, `checkpoints/2026-12-05.pt`). All **15 / 15** official examples pass end-to-end verification with `status = complete` and `bad_edge_fraction = 0.0`:
-
-| Workload / Scene on MTT S4000 | Baseline Pure-Jittor | `opt/musa` on MTT S4000 | Speedup | Physical / Quality Metrics | Status |
+| Workload / Scene on MTT S4000 | Official RTX 4090 Steady | `opt/musa` on MTT S4000 | Ratio vs. Official RTX 4090 | Quality Metrics | Status |
 |---|---:|---:|---:|---|---|
-| `benchmark_hardware.py` (`cloth_body_infer`) | 1,152.5 ms/step | **221.5 ms/step** | **5.20×** | **8/8 PASS**, primitive errors `0.0` | PASS |
-| `teapot-flat` (Full 480 steps) | 30.7 ms/step (`36.4 s`) | **25.8 ms/step (`11.7 s`)** | **1.19×** | `edge_p99 = 1.0000`, `bad_edge = 0.0` | PASS |
-| `beam-mass-ratio` (Full 240 steps) | 74.3 ms/step (`24.7 s`) | **67.6 ms/step (`15.8 s`)** | **1.10×** | `edge_p99 = 1.0222`, `bad_edge = 0.0` | PASS |
-| `twist` (Warm steady step) | 109.6 ms/step | **97.0 ms/step** | **1.13×** | `edge_p99 = 1.0032`, `bad_edge = 0.0` | PASS |
-| `sphere` (5-layer cloth + sphere + ground) | 3,653.3 ms/step | **400.1 ms/step** | **9.13×** | `body_max_depth = 0.0 mm`, `bad_edge = 0.0` | PASS |
-| `rumba` (14-panel stitched dress) | 5,274.3 ms/step | **646.3 ms/step** | **8.16×** | `edge_p99 = 1.1396`, `body_max_depth = 0.0 mm` | PASS |
-| `train.py --device musa` (`batch_size=8`) | 535.2 ms/step | **242.9 ms/step** | **2.20×** | `100%` accepted, `--resume` verified | PASS |
-| **All 15 Official Scenes (`two-layers` .. `kick`)** | — | **15/15 Complete** | — | `bad_edge_fraction = 0.0` across all 15 scenes | **15/15 PASS** |
+| `teapot-flat` (Full 480 steps) | 0.43 ms/step (`1.07 s`) | **25.8 ms/step (`11.7 s`)** | 10.9× | `edge_p99 = 1.0000`, `bad_edge = 0.0` | PASS |
+| `beam-mass-ratio` (Full 240 steps) | 0.85 ms/step (`0.80 s`) | **67.6 ms/step (`15.8 s`)** | 19.8× | `edge_p99 = 1.0222`, `bad_edge = 0.0` | PASS |
+| `twist` (Early steady step) | 1.20 ms/step | **97.0 ms/step** | 80.8× | `edge_p99 = 1.0032`, `bad_edge = 0.0` | PASS |
+| `sphere` (5-layer cloth + sphere) | 2.70 ms/step | **400.1 ms/step** *(9.1× over Pure-Jittor)* | 148.2× | `body_max_depth = 0.0 mm`, `bad_edge = 0.0` | PASS |
+| `rumba` (14-panel stitched dress) | 1.36 ms/step | **646.3 ms/step** *(8.2× over Pure-Jittor)* | 475.2× | `edge_p99 = 1.1396`, `body_max_depth = 0.0 mm` | PASS |
+| `train.py --device musa` (`batch_size=8`) | 5.67 ms/step | **242.9 ms/step** *(2.2× over Pure-Jittor)* | 42.8× | `100%` accepted, `--resume` verified | PASS |
+| **All 15 Official Scenes (Short Smoke)** | — | **15/15 Complete** | — | `bad_edge_fraction = 0.0` across all 15 scenes | **15/15 PASS** |
+
+### 3. Reproduce Benchmarks & Community Contributions
+
+```bash
+# Layer 1: 4-submodule exact Golden parity check + 6-family SIMT kernel Golden check
+python benchmarks/verify_submodules.py --device musa --backend native
+python -m bench.kernels --device musa --backend native --output outputs/musa_kernels.json
+
+# Layer 2: Rollout benchmark suite
+python benchmarks/run_benchmark.py --suite fast12 --device musa --backend native
+```
+
+Community contributions to further optimize Jittor-MUSA kernels are welcome! Verify your changes with `benchmarks/verify_submodules.py` and `benchmarks/run_benchmark.py` before submitting a Pull Request; feedback and PRs improving the benchmark suite itself are also welcome.
 
 ## Quick Start
 
-### Installation
-
-On a Moore Threads GPU server with MUSA Toolkit `5.x` and [`IGLICT/Jittor_MUSA`](https://github.com/IGLICT/Jittor_MUSA) installed:
+### Installation & Run Examples
 
 ```bash
 git clone -b opt/musa https://github.com/baiiXin/nedo-jittor.git
 cd nedo-jittor
-pip install numpy scipy PyYAML trimesh pyvista imageio-ffmpeg pytest
+pip install numpy scipy PyYAML trimesh pyvista imageio-ffmpeg matplotlib pytest
+python scripts/patch_jittor_musa.py  # apply MUSA 5.x enum/switch fix to Jittor_MUSA
 
-# Inspect and apply MUSA 5.x enum/switch compiler compatibility fixes to Jittor_MUSA
-python scripts/patch_jittor_musa.py --check
-python scripts/patch_jittor_musa.py
-```
-
-### Run Examples & Kernel Golden Tests
-
-Unpack [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) into `../nedo-examples/`:
-
-```bash
-# 1. Verify all 6 native SIMT kernel families against Golden reference
-python -m bench.kernels --device musa --backend native --output outputs/musa_kernels.json
-
-# 2. Run official examples & preview rendering on MTT S4000
 python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-05.pt --device musa --backend native --output outputs/teapot-flat
-python infer.py --config examples/configs/sphere.yaml --weights checkpoints/2026-12-05.pt --device musa --backend native --output outputs/sphere
 python render.py outputs/teapot-flat
 ```
 
 ## Compatibility & Limitations
 
-- **Full Feature Support & Automatic Fallback:** Supports all 15 official scenes, official `.pt` checkpoints, `prepare_data.py`, `train.py` (`--resume`), and `render.py`. If `mcc`/`nvcc` compilation is unavailable, `--backend auto` transparently falls back to `--backend optimized` (Pure-Jittor).
-- **MUSA Runtime Teardown & Native Alternative:** `Jittor_MUSA` on MUSA 5.2 can occasionally hang during Python C++ `atexit` destructor teardown after files are saved; entrypoints flush outputs and exit cleanly on MUSA. Because `Jittor_MUSA` lacks graph capture and `muBLAS` FP16 TensorCore fusion, users seeking maximum production speed on MTT S4000/S5000 (~`7.5×` of RTX 4090 across all 15 full-length scenes and `35 ms/step` 500k training) should use [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa).
+- **Limited Usability vs. Native `nedo-musa`:** Because `IGLICT/Jittor_MUSA` lacks `MUSAGraph` capture, BVH acceleration, and `muBLAS` FP16 TensorCore fusion, full-length cloth rollouts on this branch remain an order of magnitude slower than [`baiiXin/nedo-musa`](https://github.com/baiiXin/nedo-musa) (which achieves `3.7 ms/step` on `teapot-flat`, `28.0 ms/step` on `rumba`, and `35.0 ms/step` 500k training on the same MTT S4000).
 
 ## Acknowledgements
 
 - Original paper and implementation: **Neural Deformable Optimizer** ([zhojyu/nedo](https://github.com/zhojyu/nedo)) by Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, and Anka He Chen† ([Paper](https://zhoujingyu.com/nedo.pdf)).
-- Divide and Truncate (DAT) in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton); MUSA Jittor backend builds upon [`IGLICT/Jittor_MUSA`](https://github.com/IGLICT/Jittor_MUSA). Scene and training datasets originate from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), [VTO-Dataset](https://github.com/isantesteban/vto-dataset), and [SMPL](https://smpl.is.tue.mpg.de).
+- Divide and Truncate (DAT) in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton); MUSA Jittor backend builds upon [`IGLICT/Jittor_MUSA`](https://github.com/IGLICT/Jittor_MUSA).
 
 ```bibtex
 @misc{zhou2026nedo,
